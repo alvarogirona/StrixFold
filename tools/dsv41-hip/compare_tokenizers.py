@@ -3,7 +3,9 @@ import argparse
 import json
 from pathlib import Path
 import random
+import runpy
 import statistics
+import string
 import subprocess
 import tempfile
 
@@ -21,6 +23,7 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("new", type=Path)
     parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--stress", action="store_true", help="Include mixed scripts and low-reuse text")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -31,6 +34,12 @@ def main():
     texts = {str(n): " " + " ".join(random.Random(126157 + n).choices(WORDS, k=n)) + TASK
              for n in (131072, 409600)}
     texts["code"] = code
+    if args.stress:
+        parity = runpy.run_path(str(Path(__file__).resolve().parents[1] / "zig/tokenizer_parity.py"))
+        texts["mixed"] = " ".join(parity["FIXED"]) * 180
+        rng = random.Random(126157)
+        texts["unique"] = " ".join("".join(rng.choices(string.ascii_lowercase, k=14))
+                                   for _ in range(40000))
     with tempfile.TemporaryDirectory() as d:
         cases, out = Path(d) / "in.json", Path(d) / "out.json"
         for label, text in texts.items():
