@@ -20,7 +20,33 @@ def read(path):
     return rows
 
 
-def compare(baseline, candidate):
+def group_stats(rows):
+    timings = [r["timings"] for r in rows]
+    prefill_ms = sum(t["prompt_ms"] for t in timings)
+    decode_ms = sum(t["predicted_ms"] for t in timings)
+    # StrixFold draws the first generated token during prefill.
+    decoded = sum(max(0, t["predicted_n"] - 1) for t in timings)
+    return (prefill_ms, 1000 * sum(t["prompt_n"] for t in timings) / prefill_ms,
+            1000 * decoded / decode_ms if decode_ms else 0,
+            sum(r["tensorfold"]["time_to_first_token"] for r in rows) / len(rows))
+
+
+def report_groups(old, new):
+    print("group         n   prefill t/s       decode t/s       mean TTFT s      prefill saved")
+    for label, match in (("cold", lambda r: r["mode"] == "warmup"),
+                         ("short", lambda r: r["mode"] == "suffix" and r["suffix"] < 512),
+                         ("longer", lambda r: r["mode"] == "suffix" and r["suffix"] >= 512),
+                         ("all cached", lambda r: r["mode"] == "suffix")):
+        before, after = ([r for r in run if match(r)] for run in (old, new))
+        if not before:
+            continue
+        x, px, dx, tx = group_stats(before)
+        y, py, dy, ty = group_stats(after)
+        print(f"{label:11} {len(before):3} {px:7.1f} {py:7.1f}   {dx:6.1f} {dy:6.1f}   "
+              f"{tx:8.3f} {ty:8.3f}   {1-y/x:9.1%}")
+
+
+def compare(baseline, candidate, groups=False):
     old, new = read(baseline), read(candidate)
     print(f"\n{baseline.stem} vs {candidate.stem}")
     print("prefix   fresh     base ms    new ms   reduction   tokens  logits")
@@ -49,12 +75,16 @@ def compare(baseline, candidate):
     print(f"Total cached prefill: {base_ms:.1f} -> {new_ms:.1f} ms ({1-new_ms/base_ms:.1%} reduction)")
     if changed or logits_changed:
         raise ValueError(f"{changed} different output hashes, {logits_changed} different logits")
+    if groups:
+        report_groups(old, new)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--groups", action="store_true",
+                        help="Also compare token-weighted throughput and mean TTFT by fresh length")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidates", type=Path, nargs="+")
     args = parser.parse_args()
     for path in args.candidates:
-        compare(args.baseline, path)
+        compare(args.baseline, path, args.groups)
