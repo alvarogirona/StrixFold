@@ -44,6 +44,24 @@ def request(args, prompt, draft, limit):
                 **{k: result.get(k) for k in ("timings", "tensorfold", "usage", "speculative")})
 
 
+def suffix_sweep(args, log, size, overhead):
+    # Keep one full cache block boundary, then diverge immediately afterwards.
+    # The first warmup crosses the replay window so the prefix can be kept.
+    rng = random.Random(args.seed + size)
+    prefix = " " + " ".join(rng.choices(WORDS, k=size))
+    for i, length in enumerate([512, *args.suffixes]):
+        if length <= overhead + 1 or i >= len(WORDS):
+            raise ValueError("Invalid suffix length or too many variants")
+        tail = [WORDS[i]] + rng.choices(WORDS, k=length - overhead - 1)
+        row = request(args, prefix + " " + " ".join(tail) + TASK, True, args.tokens)
+        row.update(size=size, mode="warmup" if not i else "suffix", suffix=length, seed=args.seed)
+        print(json.dumps(row), file=log, flush=True)
+        t = row["timings"]
+        print(size, length, t["cache_n"], round(t["prompt_ms"], 2), row["tensorfold"]["token_sha"], flush=True)
+        if row["usage"]["prompt_tokens"] != size + length or t["cache_n"] != (size if i else 0):
+            raise RuntimeError("Unexpected tokenization or cache boundary")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080/v1/chat/completions")
@@ -51,6 +69,8 @@ def main():
     parser.add_argument("--links", nargs="*", default=[])
     parser.add_argument("--sizes", nargs="+", type=int, default=[8192, 32768, 131072, 409600])
     parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--suffixes", nargs="+", type=int,
+                        help="Measure incremental prefill after each aligned prefix instead of replay triples")
     parser.add_argument("--seed", type=int, default=secrets.randbits(32))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -60,7 +80,13 @@ def main():
             words = rng.choices(WORDS, k=size + 1024)
             # Calibrate chat template overhead on an unrelated short prefix.
             probe = request(args, " west" * 64 + TASK, True, 1)
-            n = size - (probe["usage"]["prompt_tokens"] - 64)
+            overhead = probe["usage"]["prompt_tokens"] - 64
+            if args.suffixes:
+                if size % 2048:
+                    raise ValueError("Suffix sweep requires aligned prefix lengths")
+                suffix_sweep(args, log, size, overhead)
+                continue
+            n = size - overhead
             if n < 128:
                 raise ValueError("Context too small")
             for mode, count, draft in (("cold", n, True), ("append", n + 1024, True),
