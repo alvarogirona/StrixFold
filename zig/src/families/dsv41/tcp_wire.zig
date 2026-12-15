@@ -56,6 +56,8 @@ pub const Options = struct {
     rto_min_us: c_int = 8000,
     /// payloads of at least this many bytes are split evenly over every link
     stripe_min: usize = 4 << 20,
+    /// Limit bytes queued per link per pass so both cables start sending promptly. Zero = unbounded.
+    send_quantum: usize = 0,
     /// connect retries for this long while the peer starts listening
     connect_ns: u64 = 300 * std.time.ns_per_s,
 };
@@ -238,7 +240,7 @@ pub const Wire = struct {
             for (parts) |*p| {
                 if (p.sent < p.total()) {
                     all = false;
-                    switch (sendPart(p)) {
+                    switch (sendPart(p, if (parts.len > 1) w.opt.send_quantum else 0)) {
                         .moved => moved = true,
                         .again => {},
                         .closed => return w.failed(error.PeerLost, "peer closed while sending"),
@@ -309,7 +311,7 @@ pub const Wire = struct {
 
 const Step = enum { moved, again, closed, err };
 
-fn sendPart(p: *Wire.Part) Step {
+fn sendPart(p: *Wire.Part, quantum: usize) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
     var iov: [2]std.posix.iovec_const = undefined;
     var n_iov: usize = 0;
@@ -322,6 +324,9 @@ fn sendPart(p: *Wire.Part) Step {
         iov[0] = .{ .base = p.out.ptr + off, .len = p.out.len - off };
         n_iov = 1;
     }
+    // Keep the header with the first slice. The next partial write resumes from
+    // the actual sendmsg result, not from the intended slice boundary.
+    if (quantum != 0) iov[n_iov - 1].len = @min(iov[n_iov - 1].len, quantum);
     const msg: c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = n_iov, .control = null, .controllen = 0, .flags = 0 };
     const r = c.sendmsg(p.fd, &msg, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
     if (r > 0) {
@@ -487,8 +492,12 @@ const test_epoch: [16]u8 = @splat(7);
 const test_opt: Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 300 * std.time.ns_per_ms, .stripe_min = 1 << 20 };
 
 fn runPair(links: usize, sizes0: []const usize, sites0: []const u32, sizes1: []const usize, sites1: []const u32) ![2]Peer {
+    return runPairOpts(links, sizes0, sites0, sizes1, sites1, test_opt);
+}
+
+fn runPairOpts(links: usize, sizes0: []const usize, sites0: []const u32, sizes1: []const usize, sites1: []const u32, opt: Options) ![2]Peer {
     const fds = try pairs(links);
-    var w0 = Wire.fromFds(0, fds[0][0..links], test_epoch, test_opt);
+    var w0 = Wire.fromFds(0, fds[0][0..links], test_epoch, opt);
     var w1 = Wire.fromFds(1, fds[1][0..links], test_epoch, test_opt);
     defer w0.close(std.time.ns_per_s);
     defer w1.close(std.time.ns_per_s);
@@ -508,6 +517,18 @@ test "payloads cross in both directions, one link and striped over two" {
         try testing.expectEqual(@as(?Error, null), r[0].result);
         try testing.expectEqual(@as(?Error, null), r[1].result);
         try testing.expectEqual(@as(usize, 0), r[0].bad + r[1].bad);
+    }
+}
+
+test "one sender slices striped payloads without changing framing or requiring the peer to slice" {
+    const sizes = [_]usize{ 0, 1, 123, 524287, 524288, 524289, 2097153, 17 };
+    const sites = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var opt = test_opt;
+    opt.send_quantum = 256 << 10;
+    const r = try runPairOpts(2, &sizes, &sites, &sizes, &sites, opt);
+    for (r) |p| {
+        try testing.expectEqual(@as(?Error, null), p.result);
+        try testing.expectEqual(@as(usize, 0), p.bad);
     }
 }
 

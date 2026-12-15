@@ -17,7 +17,10 @@ pub fn main(init: std.process.Init) !void {
     if (rank > 1 or port > 65534 or reps == 0 or reps > 1000000 or bytes == 0 or bytes > 128 << 20) return error.Usage;
     var ips: [2][4]u8 = undefined;
     for (args[5..], 0..) |arg, i| ips[i] = try link.parseIp(arg);
-    var w = try wire.Wire.open(rank, ips[0 .. args.len - 5], port, @splat(11), .{ .stripe_min = 1, .connect_ns = 5 * std.time.ns_per_s });
+    const quantum = if (std.c.getenv("TF_COLL_SEND_KIB")) |v| try std.fmt.parseInt(u16, std.mem.span(v), 10) else 0;
+    var w = try wire.Wire.open(rank, ips[0 .. args.len - 5], port, @splat(11), .{
+        .stripe_min = 1, .connect_ns = 5 * std.time.ns_per_s, .send_quantum = @as(usize, quantum) * 1024,
+    });
     defer w.close(std.time.ns_per_s);
     const out = try a.alloc(u8, bytes);
     const in = try a.alloc(u8, bytes);

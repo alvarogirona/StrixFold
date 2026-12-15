@@ -25,7 +25,9 @@
 //!   TF_COLL_GPU_WAIT_S  a GPU wait longer than this many seconds fails the collective (1-600, default 10): tcp_host's
 //!                     host waits (this rank's block reaching pinned memory, the previous upload) and tcp_proxy's
 //!                     device waits (a free slot, the peer's block); plus TF_COLL_PROGRESS_MS: a late peer's limit
-//! and one that is this rank's own (not compared): TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
+//! Rank-local (not compared):
+//!   TF_COLL_SEND_KIB  striped payload per socket per pass, in KiB (default 0: unbounded)
+//!   TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
 //! than this many seconds is logged when it ends, one line (rank, operation, site, bytes, chunk, ms, outcome)
 const std = @import("std");
 const gpu = @import("gpu");
@@ -377,6 +379,7 @@ pub fn settingsFromEnv(control_port: u16) !Settings {
     };
     if (c.getenv("TF_TP_STRIPE")) |v| s.stripe = try @import("link.zig").parseIp(std.mem.span(v));
     s.opt.stripe_min = (try envInt(usize, "TF_COLL_STRIPE_MIB", 4)) << 20;
+    s.opt.send_quantum = @as(usize, try envInt(u16, "TF_COLL_SEND_KIB", 0)) << 10;
     s.opt.rto_min_us = try envInt(c_int, "TF_COLL_RTO_MIN_US", 8000);
     s.opt.progress_ns = (try envInt(u64, "TF_COLL_PROGRESS_MS", 2000)) * std.time.ns_per_ms;
     if (c.getenv("TF_COLL_STAGING")) |v| s.staging = std.meta.stringToEnum(Staging, std.mem.span(v)) orelse return error.BadSetting;
