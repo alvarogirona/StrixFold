@@ -1203,7 +1203,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const n = self.m.nextRows(f.len - f.start);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -3204,6 +3204,7 @@ fn passModel(m: *Model, cfg: anytype, w: anytype, rings: []u64, ring_view: []u64
     m.ahead_planned = false;
     m.eh = null;
     m.split_min = 256; // (a split chunk orders its Engram gathers on the frame's pre_read)
+    m.adaptive = 0;
     m.gpa = std.testing.allocator; // (setSpans; a test with pictures frees m.spans)
     m.cfg.hidden = 8; // (a picture row: 16 bytes)
     m.image_rows = 1 << 16;

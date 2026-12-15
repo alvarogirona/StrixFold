@@ -188,6 +188,7 @@ pub const Model = struct {
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
     split_min: usize = 0,
+    adaptive: u2 = 0, // TF_DS_ADAPTIVE_PREFILL: bit 0 short splits, bit 1 replay tail
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
@@ -320,6 +321,8 @@ pub const Model = struct {
         m.ch2 = null;
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u2, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         // TF_DS_HC_INLINE, before identity builds the plan text that carries it: the value the rounds run with
@@ -663,7 +666,9 @@ pub const Model = struct {
         // deployed commit, the inputs bundle's manifest hash (the checkpoint's config, tokenizer and chat template, the
         // rank caches) and serve.conf's hash, each a 16-hex prefix; the KV caches' formats; strict mode
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
-        var ob: [128]u8 = undefined;
+        var ob: [160]u8 = undefined;
+        const order = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer);
+        const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}", .{m.adaptive});
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -674,7 +679,7 @@ pub const Model = struct {
             .round_rows = o.round_rows,
             .replay_floor = prompt.replay_floor,
             .aux = m.aux_which.name(&nb),
-            .gather = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer),
+            .gather = ob[0 .. order.len + extra.len],
             .engram_rows = m.engram_rows,
             .deploy = launchId("TF_DS_DEPLOY"),
             .bundle = launchId("TF_DS_BUNDLE"),
@@ -941,6 +946,16 @@ pub const Model = struct {
         m.fill_slot = slot;
     }
 
+    /// Only reshape the last two chunks when the normal boundary is *inside*
+    /// the replay window, so no snapshot or disk block can be kept there.
+    /// Leave room for two 256+ row halves instead of a second tiny decoder pass.
+    pub fn nextRows(m: *const Model, left: usize) usize {
+        if (m.adaptive & 2 != 0 and left > chunk_rows and left - chunk_rows < m.eng.c.window and
+            m.eng.c.window == 128 and m.ch.spans.len == 0)
+            return chunk_rows - 512;
+        return @min(chunk_rows, left);
+    }
+
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
     /// layer with the served bounded replay (replay = the prompt's length - the window: an encoder-only chunk stops at
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
@@ -949,8 +964,10 @@ pub const Model = struct {
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         if (m.split_min > 0) {
-            const s = splitAt(n, replay -| start, m.ch.cap, m.ch2.?.cap) orelse 0;
-            if (s >= m.split_min or n > m.ch.cap) {
+            const enc = replay -| start;
+            const short = if (m.adaptive & 1 != 0 and m.ch.spans.len == 0) shortSplit(n, enc) else null;
+            const s = short orelse splitAt(n, enc, m.ch.cap, m.ch2.?.cap) orelse 0;
+            if (short != null or s >= m.split_min or n > m.ch.cap) {
                 if (s == 0) return error.ChunkTooLong;
                 if (m.ptimer == null and m.split_zip) return m.fillSplit(seq, start, n, s, replay, pre_read);
                 // a profile times the halves one after the other, each with fillChunk's phases (and without the zip
@@ -960,6 +977,15 @@ pub const Model = struct {
             }
         }
         return m.fillWhole(seq, start, n, replay);
+    }
+
+    /// The regular window-aligned split leaves only 128 rows in A below
+    /// 512 rows. Balance in 64-row tiles, keeping both halves above the
+    /// grouped-linear threshold and all replay rows in B.
+    fn shortSplit(n: usize, enc: usize) ?usize {
+        if (n < 384 or n >= 512) return null;
+        const a: usize = if (n >= 448) 256 else 192;
+        return if (a <= enc) a else null;
     }
 
     /// Where fillSplit cuts a chunk of n rows whose first `enc` rows are before the replay cut: near n / 2, the first
@@ -1043,7 +1069,7 @@ pub const Model = struct {
                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
                     // the next chunk's rows while this one's layers run
-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    const nn = m.nextRows(m.fill_seq.len - start - n);
                     eh.ahead_start = start + n;
                     eh.ahead_n = nn;
                     eh.ahead_ready = .{ false, false };
@@ -1102,7 +1128,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+            const nn = m.nextRows(m.fill_seq.len - start - n);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
@@ -1455,6 +1481,40 @@ test "a split keeps the first half encoder-only and both halves within their chu
     try std.testing.expectEqual(@as(?usize, 384), Model.splitAt(800, 2048, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, 72), Model.splitAt(200, 72, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, null), Model.splitAt(2048, 900, 1024, 1024)); // the second half cannot fit
+}
+
+test "adaptive prefill keeps every reusable boundary and avoids splitting replay" {
+    var m: Model = undefined;
+    m.eng.c = &m.cfg;
+    m.cfg.window = 128;
+    m.ch.spans = &.{};
+    m.adaptive = 3;
+    for (1..3 * chunk_rows + 1) |len| {
+        var left = len;
+        const replay = len -| 128;
+        while (left > 0) {
+            const n = m.nextRows(left);
+            const start = len - left;
+            try std.testing.expect(n > 0 and n <= chunk_rows);
+            if (n != left) {
+                try std.testing.expect(start + n <= replay);
+                try std.testing.expect(n % 128 == 0);
+                if (start + chunk_rows <= replay) try std.testing.expectEqual(chunk_rows, n);
+            }
+            if (Model.shortSplit(n, replay -| start)) |s| {
+                try std.testing.expect(s % 4 == 0 and s >= 192 and n - s >= 192);
+                try std.testing.expect(start + s <= replay);
+            }
+            left -= n;
+        }
+    }
+    try std.testing.expectEqual(@as(?usize, 192), Model.shortSplit(384, 256));
+    try std.testing.expectEqual(@as(?usize, null), Model.shortSplit(384, 191));
+    try std.testing.expectEqual(@as(?usize, 256), Model.shortSplit(511, 383));
+    try std.testing.expectEqual(@as(usize, 1536), m.nextRows(2175));
+    try std.testing.expectEqual(@as(usize, 2048), m.nextRows(2176));
+    m.adaptive = 0;
+    try std.testing.expectEqual(@as(usize, 2048), m.nextRows(2049));
 }
 
 test "a launch identity is one plan token of at most 16 characters" {
