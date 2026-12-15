@@ -259,7 +259,7 @@ test "a rank's tensors in load order: the split's ranges, keys as Python prints 
     for (w) |x| {
         if (std.mem.eql(u8, x.key, "layers.0.attn.wq_b|(16384, 32768)|None|tr")) seen_wq_b = x.n16.? == 1024 and x.k16.? == 80;
         if (std.mem.eql(u8, x.key, "layers.3.ffn.experts.383.w2|None|(1152, 2304)|tr")) seen_down = x.k16.? == 72 and x.n16.? == 320;
-        if (std.mem.eql(u8, x.key, "layers.14.engram.wkv|None|(3072, 6144)|tr")) seen_engram = x.k16.? == 192;
+        if (std.mem.eql(u8, x.key, "layers.14.engram.wkv|None|(3072, 6144)|dense")) seen_engram = x.dtype == .bf16 and x.k16 == null;
         if (std.mem.startsWith(u8, x.key, "layers.0.attn.wo_a.slice.") and std.mem.endsWith(u8, x.key, "|tr")) wo_a += 1;
     }
     try std.testing.expect(seen_wq_b and seen_down and seen_engram);
@@ -313,7 +313,7 @@ test "the 2D split: node 2 (rank 0 of pair 1) keeps pair 1's blocks, DSpark stay
         "layers.0.attn.wo_b|(2560, 5120)|(0, 4096)|tr",
         "layers.0.ffn.experts.0.w1|(640, 1152)|None|tr",
         "layers.0.ffn.experts.0.w2|(2560, 5120)|(0, 1152)|tr",
-        "layers.1.engram.wkv|(12800, 25600)|(0, 3072)|tr",
+        "layers.1.engram.wkv|(12800, 25600)|(0, 3072)|dense",
         "mtp.0.attn.wq_b|(0, 16384)|None|tr",
         "mtp.0.attn.wo_a.slice.3|None|None|tr",
     };
