@@ -188,7 +188,7 @@ pub const Model = struct {
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
     split_min: usize = 0,
-    adaptive: u2 = 0, // TF_DS_ADAPTIVE_PREFILL: bit 0 short splits, bit 1 replay tail
+    adaptive: u3 = 0, // TF_DS_ADAPTIVE_PREFILL: 1 short splits, 2 replay tail, 4 whole-chunk Engram overlap
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
@@ -321,7 +321,7 @@ pub const Model = struct {
         m.ch2 = null;
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
-        m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u2, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u3, std.mem.span(v), 10) catch return error.BadSetting else 0;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -1040,6 +1040,9 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
+        const overlap = m.adaptive & 4 != 0 and n >= 128 and ch.spans.len == 0 and !m.phase_timer and
+            m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(e);
+        var posted: ?usize = null;
         for (0..c.layers) |li| {
             if (li == c.layers / 2) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
@@ -1054,7 +1057,7 @@ pub const Model = struct {
                 floor = replay;
                 kv_done = li;
             }
-            if (e.w.layers[li].engram_wkv != null) {
+            if (posted != li and e.w.layers[li].engram_wkv != null) {
                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
                 if (ahead) |th| {
                     th.join();
@@ -1062,21 +1065,7 @@ pub const Model = struct {
                 }
                 if (eh.ahead_err) |err| return err;
                 try prompt.engramApply(e, ch, eh, li, seq);
-                const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
-                const ne = @min(2, c.engram_layers.slice().len);
-                if (j + 1 < ne) {
-                    if (!eh.ahead_ready[j + 1])
-                        ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
-                } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-                    // the next chunk's rows while this one's layers run
-                    const nn = m.nextRows(m.fill_seq.len - start - n);
-                    eh.ahead_start = start + n;
-                    eh.ahead_n = nn;
-                    eh.ahead_ready = .{ false, false };
-                    eh.ahead_err = null;
-                    m.ahead_planned = true;
-                    m.ahead = std.Thread.spawn(.{}, prompt.engramReadAheadAll, .{ eh, c, m.fill_seq[0 .. start + n + nn], start + n, nn }) catch null;
-                }
+                try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
             try prompt.attnMixes(e, ch, li);
@@ -1088,6 +1077,11 @@ pub const Model = struct {
             if (pt) |t| try t.mark(m.stream, .mix_attn);
             try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
             if (pt) |t| try t.mark(m.stream, .attn);
+            if (overlap and li + 1 < c.layers / 2 and e.w.layers[li + 1].engram_wkv != null) {
+                try m.overlapWholeEngram(seq, li, &ahead);
+                posted = li + 1;
+                continue;
+            }
             try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
             if (pt) |t| try t.mark(m.stream, .gather_a);
             try prompt.ffnMixes(e, ch, li);
@@ -1117,7 +1111,44 @@ pub const Model = struct {
         return true;
     }
 
-    /// fillSplit, once both halves' Engram rows of layer li are uploaded: the next Engram layer's rows, or the next
+    /// Keep a short chunk whole. The next layer's token-only projection can run
+    /// during the attention gather. Trade its rows during the FFN, then compute
+    /// the peer projection during the MoE gather; only the gate needs both.
+    fn overlapWholeEngram(m: *Model, seq: []const i32, li: usize, ahead: *?std.Thread) !void {
+        const e = &m.eng;
+        const ch = &m.ch;
+        const eh = &m.eh.?;
+        const next = li + 1;
+        const count = ch.n * e.c.hidden;
+        const attn = try e.comm.gatherBegin(.at(.prompt_attn, li), ch.attnOut(e), ch.ga, count, .f32, e.s);
+        if (ahead.*) |th| {
+            th.join();
+            ahead.* = null;
+        }
+        if (eh.ahead_err) |err| return err;
+        var tq = try prompt.engramRows(e, ch, eh, next, seq, true, false);
+        try m.engramAheadNext(next, seq, ch.start, ch.n, ahead);
+        try e.comm.gatherEnd(attn, e.s);
+
+        const x = prompt.engramXchg(e, ch, next, 0);
+        const rows = try e.comm.gatherBegin(.at(.prompt_engram, next), x.send, x.recv, x.count, x.dtype, e.s);
+        try prompt.ffnMixes(e, ch, li);
+        try prompt.moe(e, ch, li);
+        try e.comm.gatherEnd(rows, e.s);
+
+        const moe = try e.comm.gatherBegin(.at(.prompt_moe, li), ch.moeOut(e), ch.gm, count, .f32, e.s);
+        prompt.endLayer(ch);
+        try prompt.engramSum(e, ch, next);
+        try e.comm.gatherEnd(moe, e.s);
+
+        const y = prompt.engramXchg(e, ch, next, 1);
+        const sums = try e.comm.gatherBegin(.at(.prompt_engram, next), y.send, y.recv, y.count, y.dtype, e.s);
+        try prompt.engramPost(e, ch);
+        try e.comm.gatherEnd(sums, e.s);
+        try prompt.engramGate(e, ch, eh, next, .halves, &tq);
+    }
+
+    /// Once the chunk's Engram rows of layer li are uploaded: the next Engram layer's rows, or the next
     /// chunk's, may be read now (on a thread).
     fn engramAheadNext(m: *Model, li: usize, seq: []const i32, start: usize, n: usize, ahead: *?std.Thread) !void {
         const c = m.eng.c;
