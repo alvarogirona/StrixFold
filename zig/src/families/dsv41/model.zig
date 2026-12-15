@@ -1041,7 +1041,7 @@ pub const Model = struct {
             }
         }
         const overlap = m.adaptive & 4 != 0 and n >= 128 and ch.spans.len == 0 and !m.phase_timer and
-            m.split_zip and m.engram_rows and m.eh != null and prompt.engramHalves(e);
+            m.split_zip and m.eh != null and prompt.engramHalves(e);
         var posted: ?usize = null;
         for (0..c.layers) |li| {
             if (li == c.layers / 2) {
@@ -1112,8 +1112,8 @@ pub const Model = struct {
     }
 
     /// Keep a short chunk whole. The next layer's token-only projection can run
-    /// during the attention gather. Trade its rows during the FFN, then compute
-    /// the peer projection during the MoE gather; only the gate needs both.
+    /// during the attention gather. Exchange it during the FFN. Keep the
+    /// original full-width GEMM: on HIP a column split can change its result.
     fn overlapWholeEngram(m: *Model, seq: []const i32, li: usize, ahead: *?std.Thread) !void {
         const e = &m.eng;
         const ch = &m.ch;
@@ -1126,26 +1126,19 @@ pub const Model = struct {
             ahead.* = null;
         }
         if (eh.ahead_err) |err| return err;
-        var tq = try prompt.engramRows(e, ch, eh, next, seq, true, false);
+        var tq = try prompt.engramRows(e, ch, eh, next, seq, false, false);
         try m.engramAheadNext(next, seq, ch.start, ch.n, ahead);
         try e.comm.gatherEnd(attn, e.s);
 
-        const x = prompt.engramXchg(e, ch, next, 0);
-        const rows = try e.comm.gatherBegin(.at(.prompt_engram, next), x.send, x.recv, x.count, x.dtype, e.s);
+        const width = e.w.layers[next].engram_wkv.?.n;
+        const projection = try e.comm.gatherBegin(.at(.prompt_engram, next), ch.engramOut(e, width), ch.ekg, ch.n * width, .f32, e.s);
         try prompt.ffnMixes(e, ch, li);
         try prompt.moe(e, ch, li);
-        try e.comm.gatherEnd(rows, e.s);
-
-        const moe = try e.comm.gatherBegin(.at(.prompt_moe, li), ch.moeOut(e), ch.gm, count, .f32, e.s);
+        try e.comm.gatherEnd(projection, e.s);
+        try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
         prompt.endLayer(ch);
-        try prompt.engramSum(e, ch, next);
-        try e.comm.gatherEnd(moe, e.s);
-
-        const y = prompt.engramXchg(e, ch, next, 1);
-        const sums = try e.comm.gatherBegin(.at(.prompt_engram, next), y.send, y.recv, y.count, y.dtype, e.s);
         try prompt.engramPost(e, ch);
-        try e.comm.gatherEnd(sums, e.s);
-        try prompt.engramGate(e, ch, eh, next, .halves, &tq);
+        try prompt.engramGate(e, ch, eh, next, .whole, &tq);
     }
 
     /// Once the chunk's Engram rows of layer li are uploaded: the next Engram layer's rows, or the next
