@@ -1572,7 +1572,7 @@ fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
 /// half, gathered once here: the peer's strips of these columns, their svh and the peer's suh (and k, n, k2, plan_n), so
 /// a half's phase 0 moves its n x K bf16 rows instead of n x en / 2 fp32 projections. Both ranks reach the same choice:
-/// a layer whose linears differ in K or K2, has a dense copy or whose rows and projection do not fit phase 0's space
+/// a layer whose linears differ in K, K2 or storage, or whose rows and projection do not fit phase 0's space
 /// keeps the projections exchange.
 pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     const r: usize = e.comm.rank;
@@ -1581,8 +1581,11 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
-        const st = exl3_linear.strides(ew);
-        const wb = std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);
+        const weight_bytes = if (ew.dense != 0)
+            @as(usize, mine.n) * ew.k * 2
+        else
+            (mine.n / 128) * @as(usize, @intCast(exl3_linear.strides(ew)[1])) * 4;
+        const wb = std.mem.alignForward(usize, weight_bytes, 256);
         const vb = std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
         const ub = std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
         // the headers first: k, n, k2, plan_n, dense, the block's bytes
@@ -1597,14 +1600,34 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         var hs: [2]Hdr = undefined;
         try gpu.copyD2H(e.d, std.mem.asBytes(&hs), hbuf);
         const ph = hs[1 - r];
-        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != 0 or hdr.dense != 0) continue;
+        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != hdr.dense) continue;
         // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
         // bytes spare
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
+        if (ew.dense != 0) {
+            // Transfer just the peer's contiguous BF16 half once. Keep each gather
+            // within a proxy slot instead of allocating two full projection buffers.
+            if (weight_bytes % 4 != 0 or ew.n % 2 != 0) continue;
+            var other = mine;
+            other.dense = try a.take(weight_bytes);
+            const chunk = 4 * 1024 * 1024;
+            const stage = try a.take(2 * chunk);
+            var off: usize = 0;
+            while (off < weight_bytes) : (off += chunk) {
+                const len = @min(chunk, weight_bytes - off);
+                const src = stage + r * len;
+                try gpu.copyD2DAsync(e.d, e.s.handle, src, mine.dense + off, len);
+                try e.comm.allGather(.at(.prompt_engram, li), src, stage, len / 4, .u32, e.s);
+                try gpu.copyD2DAsync(e.d, e.s.handle, other.dense + off, stage + (1 - r) * len, len);
+            }
+            try e.s.synchronize();
+            e.engram_peer[j] = other;
+            continue;
+        }
         const buf = try a.take(2 * bytes);
         const own = buf + r * bytes;
         try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
-        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4);
+        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, weight_bytes);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb, mine.svh, @as(usize, mine.n) * 2);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb + vb, ew.suh, @as(usize, ew.k) * 2);
         try e.comm.allGather(.at(.prompt_engram, li), own, buf, bytes / 4, .u32, e.s);
