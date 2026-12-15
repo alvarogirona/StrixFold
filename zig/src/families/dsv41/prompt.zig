@@ -644,12 +644,23 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
     var off: usize = 0;
+    var count: usize = 0;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        if (l.dense != 0) {
+            if (types[i] == .f32) {
+                try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, l, xs[i], ldxs[i], outs[i], ldos[i], m, false);
+            } else if (types[i] == .bf16 and comptime gpu.backend == .hip) {
+                try e.blas.gemmBf16(l.dense, xs[i], ldxs[i], outs[i], ldos[i], m, l.k, l.n, false, true);
+            } else return error.UnsupportedDType;
+            continue;
+        }
+        calls[count] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        count += 1;
         off += m * l.k;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    if (count == 0) return;
+    try exl3_linear.rotMany(e.lin, e.s, calls[0..count], m, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..count], m, ch.gz, true, true);
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
@@ -801,7 +812,10 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
     if (l.dense != 0) {
         // a dense projection (fp32 out: wo_b, the shared expert's down): hipBLAS for every prompt chunk
-        if (out_type != .fp32) return error.UnsupportedDType;
+        if (out_type == .bf16) {
+            if (comptime gpu.backend == .hip) return e.blas.gemmBf16(l.dense, x, ldx, out, os, m, l.k, l.n, false, true);
+            return error.UnsupportedDType;
+        }
         return dense.gemm(e.blas, l, x, ldx, out, os, m, false);
     }
     if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
@@ -1603,6 +1617,12 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
 /// Column half `half` of a linear (N a multiple of 256): its 128-column strips' words and its svh, with the whole
 /// linear's decode plan (plan_n), so each column is computed exactly as by the whole.
 fn colHalf(l: weights.Linear, half: usize) weights.Linear {
+    if (l.dense != 0) {
+        var slice = l;
+        slice.n /= 2;
+        slice.dense += half * slice.n * l.k * 2;
+        return slice;
+    }
     const s = exl3_linear.strides(l);
     const hn = l.n / 2;
     var p = l;

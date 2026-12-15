@@ -312,6 +312,23 @@ const Run = struct {
         try o.put(r.a, "exact_mode", .{ .string = "exact" });
         if (reply.stop_sequence) |s| try o.put(r.a, "stop_sequence", .{ .string = s });
         try o.put(r.a, "tensorfold", reply.runtime);
+        const a = r.a;
+        const runtime = reply.runtime.object;
+        const prefill = runtime.get("prefill_seconds") orelse .null;
+        const decode = runtime.get("decode_seconds") orelse .null;
+        const prompt_s: f64 = if (prefill == .float) prefill.float else 0;
+        const decode_s: f64 = if (decode == .float) decode.float else 0;
+        const prompt_n = reply.prompt_tokens -| reply.cached_tokens;
+        const decode_n = reply.completion_tokens -| 1;
+        const timings = try json.newObject(a);
+        try timings.put(a, "cache_n", try json.intValue(a, reply.cached_tokens));
+        try timings.put(a, "prompt_n", try json.intValue(a, prompt_n));
+        try timings.put(a, "prompt_ms", .{ .float = prompt_s * 1000 });
+        try timings.put(a, "prompt_per_second", .{ .float = if (prompt_s > 0) @as(f64, @floatFromInt(prompt_n)) / prompt_s else 0 });
+        try timings.put(a, "predicted_n", try json.intValue(a, reply.completion_tokens));
+        try timings.put(a, "predicted_ms", .{ .float = decode_s * 1000 });
+        try timings.put(a, "predicted_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_n)) / decode_s else 0 });
+        try o.put(a, "timings", .{ .object = timings });
         try o.put(r.a, "speculative", reply.speculative);
     }
 

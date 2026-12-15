@@ -38,7 +38,7 @@ pub fn gemm(b: *const blas.Blas, l: weights.Linear, x: u64, ldx: usize, y: u64, 
     if (l.dense == 0) return error.NotDense;
     if (rows == 0) return;
     if (comptime gpu.backend == .hip) {
-        try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate);
+        try b.gemmBf16(l.dense, x, ldx, y, ldy, rows, l.k, l.n, accumulate, false);
     } else return error.NotPortedYet;
 }
 

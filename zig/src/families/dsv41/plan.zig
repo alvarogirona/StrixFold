@@ -187,15 +187,15 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
     if (c.kv_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+        try b.dense(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null);
         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        if (c.ratios[i] > 1) try b.dense(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null);
     }
     if (c.index_sources.has(i)) {
         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
         try b.plain(try b.fmt("{s}.attn.indexer.weights_proj.weight", .{p}), .f32);
         if (c.kv_sources.has(i)) {
-            try b.exl3(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null, c.head_dim, c.index_head_dim);
+            try b.dense(try b.fmt("{s}.attn.indexer.wk", .{p}), null, null);
             try b.plain(try b.fmt("{s}.attn.indexer.k_norm.weight", .{p}), null);
         }
     }
@@ -212,7 +212,7 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         } else try b.exl3(try b.fmt("{s}.w2", .{ep}), xp.dcols, xp.half, null, d);
     }
     if (c.engram_layers.has(i)) {
-        try b.exl3(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)), null, null);
+        try b.dense(try b.fmt("{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
         try b.plain(try b.fmt("{s}.engram.q_weight", .{p}), .f32);
         try b.plain(try b.fmt("{s}.engram.k_weight", .{p}), .f32);
     }
@@ -234,8 +234,8 @@ pub fn wants(a: std.mem.Allocator, c: Config, s: Split, dspark: bool, dn: Dense)
         try b.exl3("mtp.0.main_proj", null, null, c.dspark_taps.len * c.hidden, c.hidden);
         try b.plain("mtp.0.main_norm.weight", null);
         try b.plain(try b.fmt("{s}.norm.weight", .{last}), null);
-        try b.plain(try b.fmt("{s}.markov_head.embed.weight", .{last}), null);
-        try b.plain(try b.fmt("{s}.markov_head.head.weight", .{last}), null);
+        try b.plain(try b.fmt("{s}.markov_head.markov_w1.weight", .{last}), null);
+        try b.plain(try b.fmt("{s}.markov_head.markov_w2.weight", .{last}), null);
         try b.plain(try b.fmt("{s}.confidence_head.proj.weight", .{last}), null);
     }
     return b.out.items;

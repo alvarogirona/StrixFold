@@ -158,6 +158,7 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
             // [N, K]: output columns are the weight's rows, input rows its columns
             if (s.t.rank != 2) return error.UnexpectedTensor;
             if (k.cols) |c| out.shape[0] = c[1] - c[0];
+            if (s.t.dtype == .f16) out.dtype = .bf16;
             if (k.rows) |r| out.shape[1] = r[1] - r[0];
         } else if (std.mem.eql(u8, k.part, "tr")) {
             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
@@ -204,6 +205,13 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
     if (!k.exl3) {
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
+        if (from == .bf16 and k.dtype.? == .f32) {
+            for (0..t.bytes.len / 2) |i| {
+                const hi = std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little);
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, hi) << 16, .little);
+            }
+            return;
+        }
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
         return error.UnsupportedConversion;
     }
@@ -216,6 +224,16 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
         const w = want.shape[1] * es;
         if (n0 + want.shape[0] > t.dim(0) or k0 * es + w > kk * es) return error.BadSlice;
         for (0..want.shape[0]) |i| @memcpy(out[i * w ..][0..w], t.bytes[((n0 + i) * kk + k0) * es ..][0..w]);
+        // 1214 stores these projections in half; round once to BF16 for HIP.
+        if (t.dtype == .f16) {
+            var j: usize = 0;
+            while (j < out.len) : (j += 2) {
+                const b = out[j..][0..2];
+                const v: f16 = @bitCast(std.mem.readInt(u16, b, .little));
+                const bits: u32 = @bitCast(@as(f32, @floatCast(v)));
+                std.mem.writeInt(u16, b, @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16), .little);
+            }
+        }
         return;
     }
     if (std.mem.eql(u8, k.part, "tr")) {
