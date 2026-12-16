@@ -247,10 +247,11 @@ const Reply = struct {
     cx: *Cx,
     items: std.ArrayList(*json.Object) = .empty,
     current: ?*json.Object = null,
-    calls: std.AutoArrayHashMapUnmanaged(i64, *json.Object) = .empty,
+    calls: std.AutoArrayHashMapUnmanaged(i64, Call) = .empty,
     seq: u64 = 0,
     final: ?Value = null,
 
+    const Call = struct { item: *json.Object, arguments: std.ArrayList(u8) = .empty };
     const E = error{Closed};
 
     fn obj(r: *Reply) E!*json.Object {
@@ -377,15 +378,16 @@ const Reply = struct {
         for (calls.array) |call| {
             const function = call.get("function") orelse Value.null;
             const at: i64 = if (call.get("index")) |ix| ix.int64() orelse 0 else 0;
-            const item = r.calls.get(at) orelse blk: {
+            const got = r.calls.getOrPut(r.a, at) catch return error.Closed;
+            if (!got.found_existing) {
                 const id = textOf(call.get("id")) orelse (ids.make(r.a, "call_", 32) catch return error.Closed);
                 const name = textOf(function.get("name")) orelse "";
-                const made = try r.open("function_call", id, name);
-                r.calls.put(r.a, at, made) catch return error.Closed;
-                break :blk made;
-            };
+                got.value_ptr.* = .{ .item = try r.open("function_call", id, name) };
+            }
             if (textOf(function.get("arguments"))) |args| {
-                try r.put(item, "arguments", .{ .string = std.mem.concat(r.a, u8, &.{ item.get("arguments").?.string, args }) catch return error.Closed });
+                const item = got.value_ptr.item;
+                got.value_ptr.arguments.appendSlice(r.a, args) catch return error.Closed;
+                try r.put(item, "arguments", .{ .string = got.value_ptr.arguments.items });
                 try r.event("response.function_call_arguments.delta", &.{ .{ "item_id", item.get("id").? }, .{ "output_index", try r.int(r.index(item)) }, .{ "delta", .{ .string = args } } });
             }
         }
