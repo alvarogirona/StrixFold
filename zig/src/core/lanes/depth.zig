@@ -17,6 +17,8 @@ pub const Constants = struct {
 pub const State = struct {
     p: []f64,
     rounds: u64 = 0,
+    head_samples: u64 = 0,
+    shared_turns: u64 = 0,
     plain: ?u64 = null,
     wait: ?u64 = null,
     ms: ?Table = null, // plain_guard: the stream's own round times
@@ -55,6 +57,7 @@ pub const Rule = struct {
     mtp_step_ms: f64,
     plain_guard: bool,
     node_probabilities: bool,
+    adaptive_shared: bool = false,
     batch_rows: u32,
     round_ms: Table = .{}, // a round's wall time by drafts, shared by every stream
     overhead: std.ArrayList(Overhead) = .empty, // a shared round's ms past its forward, by streams (insertion order)
@@ -75,6 +78,7 @@ pub const Rule = struct {
     /// Draft j was tried when drafts 1 .. j - 1 were kept; its estimate moves toward whether it was kept.
     pub fn observeDepth(r: *Rule, who: Who, proposed: i64, accepted: i64) !void {
         const p = try r.rates(who);
+        if (proposed > 0) who.state.*.?.head_samples += 1;
         const n = @min(@max(proposed, 0), @as(i64, @intCast(p.len)));
         var j: i64 = 0;
         while (j < n) : (j += 1) {
@@ -189,10 +193,16 @@ pub const Rule = struct {
     /// Head drafts for the streams of a shared round, sized by allocation over their chain chances.
     pub fn budgets(r: *Rule, whos: []Who, probe: Probe, out: []i64) !void {
         if (r.node_probabilities) {
+            var live: usize = 0;
+            if (r.adaptive_shared) for (whos) |w| {
+                live += @intFromBool(!w.finished);
+            };
             for (whos, out) |*w, *o| {
                 const inner = try r.headDepth(w, null, probe);
                 const granted: i64 = if (w.granted) |g| g else r.most_drafts;
-                o.* = try r.headDepth(w, @min(inner, granted + r.k.draft_slack), probe);
+                const limit = @min(inner, granted + r.k.draft_slack);
+                const cap = if (live >= 4 and limit > 0) sharedLimit(w.state, live, r.batch_rows, limit) else limit;
+                o.* = try r.headDepth(w, cap, probe);
             }
             return;
         }
@@ -250,6 +260,34 @@ pub const Rule = struct {
         try r.overhead.append(r.gpa, .{ .streams = streams, .ms = extra });
     }
 };
+
+// Keep one pending row per stream, then offer one more than a fair
+// share. A zero budget saves the entire draft block on low-hit streams.
+// Periodic full offers let both the acceptance and the last grant recover.
+fn sharedLimit(state: *?State, live: usize, rows: u32, limit: i64) i64 {
+    const spare = rows -| live;
+    const ceiling: i64 = @intCast((spare + live - 1) / live + 1);
+    if (state.*) |*st| {
+        st.shared_turns += 1;
+        if (st.shared_turns % 8 == 0) return limit;
+        if (live >= spare and st.head_samples >= 8 and st.p.len > 0 and st.p[0] < 0.35) return 0;
+    }
+    return @min(limit, ceiling);
+}
+
+test "shared offers respect pressure, retry poor streams, and recover" {
+    var rate = [_]f64{0.25};
+    var state: ?State = null;
+    try std.testing.expectEqual(@as(i64, 3), sharedLimit(&state, 7, 16, 5));
+    state = .{ .p = &rate, .head_samples = 7 };
+    try std.testing.expectEqual(@as(i64, 2), sharedLimit(&state, 10, 16, 5));
+    state.?.head_samples = 8;
+    for (0..6) |_| try std.testing.expectEqual(@as(i64, 0), sharedLimit(&state, 10, 16, 5));
+    try std.testing.expectEqual(@as(i64, 5), sharedLimit(&state, 10, 16, 5));
+    try std.testing.expectEqual(@as(i64, 1), sharedLimit(&state, 4, 16, 1));
+    rate[0] = 0.6;
+    try std.testing.expectEqual(@as(i64, 2), sharedLimit(&state, 10, 16, 5));
+}
 
 fn distance(a: u32, b: usize) usize {
     const x: usize = a;
