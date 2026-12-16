@@ -228,12 +228,22 @@ pub const Wire = struct {
             const hi = @min(out.len, lo + chunk);
             io[i] = .{
                 .fd = w.fds[i],
-                .hdr_out = .{ .magic = magic, .version = version, .flags = 0, .epoch = w.epoch, .seq = w.seq, .bytes = out.len, .site = site, .rank = w.rank, .part = @intCast(i), .parts = @intCast(parts) },
+                .hdr_out = .{ .magic = magic, .version = version, .flags = @intFromBool(w.stream), .epoch = w.epoch, .seq = w.seq, .bytes = out.len, .site = site, .rank = w.rank, .part = @intCast(i), .parts = @intCast(parts) },
                 .out = out[lo..hi],
                 .in = in[lo..hi],
             };
         }
-        if (w.stream) return w.run(io[0..parts], true);
+        if (w.stream) {
+            // Linux can report an RX CRC error only to the journal. Never
+            // publish a gather to the GPU until every part has been checked.
+            for (io[0..parts]) |*p| p.sum_out = std.hash.XxHash3.hash(w.seq, p.out);
+            try w.run(io[0..parts], true);
+            for (io[0..parts]) |*p| {
+                if (p.sum_in != std.hash.XxHash3.hash(w.seq, p.in))
+                    return w.failed(error.Mismatch, "USB4STREAM payload checksum mismatch");
+            }
+            return;
+        }
         return w.run(io[0..parts], false);
     }
 
@@ -246,14 +256,16 @@ pub const Wire = struct {
         fd: c.fd_t,
         hdr_out: Header,
         hdr_in: Header = undefined,
+        sum_out: u64 = 0,
+        sum_in: u64 = undefined,
         out: []const u8,
         in: []u8,
         sent: usize = 0, // header + payload bytes sent
         got: usize = 0, // header + payload bytes received
         checked: bool = false,
 
-        fn total(p: *const Part) usize {
-            return @sizeOf(Header) + p.out.len;
+        fn total(p: *const Part, comptime stream: bool) usize {
+            return @sizeOf(Header) + p.out.len + if (stream) @as(usize, 8) else 0;
         }
     };
 
@@ -265,7 +277,7 @@ pub const Wire = struct {
             var moved = false;
             var all = true;
             for (parts) |*p| {
-                if (p.sent < p.total()) {
+                if (p.sent < p.total(stream)) {
                     all = false;
                     switch (sendPart(p, if (parts.len > 1) w.opt.send_quantum else 0, stream)) {
                         .moved => moved = true,
@@ -274,7 +286,7 @@ pub const Wire = struct {
                         .err => return w.failed(error.SocketFailed, "send failed"),
                     }
                 }
-                if (p.got < p.total()) {
+                if (p.got < p.total(stream)) {
                     all = false;
                     switch (recvPart(p, stream)) {
                         .moved => {
@@ -332,7 +344,7 @@ pub const Wire = struct {
         const m = p.hdr_out;
         return h.magic == magic and h.version == version and std.mem.eql(u8, &h.epoch, &w.epoch) and h.seq == m.seq and
             h.bytes == m.bytes and h.site == m.site and h.rank == 1 - w.rank and h.part == m.part and h.parts == m.parts and
-            h.flags == 0;
+            h.flags == m.flags;
     }
 };
 
@@ -340,20 +352,29 @@ const Step = enum { moved, again, closed, err };
 
 fn sendPart(p: *Wire.Part, quantum: usize, comptime stream: bool) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
-    var iov: [2]std.posix.iovec_const = undefined;
+    var iov: [if (stream) 3 else 2]std.posix.iovec_const = undefined;
     var n_iov: usize = 0;
     if (p.sent < hdr.len) {
         iov[0] = .{ .base = hdr.ptr + p.sent, .len = hdr.len - p.sent };
         iov[1] = .{ .base = p.out.ptr, .len = p.out.len };
         n_iov = if (p.out.len > 0) 2 else 1;
-    } else {
+    } else if (p.sent < hdr.len + p.out.len) {
         const off = p.sent - hdr.len;
         iov[0] = .{ .base = p.out.ptr + off, .len = p.out.len - off };
         n_iov = 1;
     }
     // Keep the header with the first slice. The next partial write resumes from
     // the actual sendmsg result, not from the intended slice boundary.
-    if (quantum != 0) iov[n_iov - 1].len = @min(iov[n_iov - 1].len, quantum);
+    const remaining = p.out.len -| (p.sent -| hdr.len);
+    if (quantum != 0 and remaining > quantum) iov[n_iov - 1].len = quantum;
+    if (stream) {
+        const end = hdr.len + p.out.len;
+        if (quantum == 0 or remaining <= quantum) {
+            const off = p.sent -| end;
+            iov[n_iov] = .{ .base = std.mem.asBytes(&p.sum_out)[off..].ptr, .len = 8 - off };
+            n_iov += 1;
+        }
+    }
     const msg: c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = n_iov, .control = null, .controllen = 0, .flags = 0 };
     const r = if (stream) c.writev(p.fd, &iov, @intCast(n_iov)) else c.sendmsg(p.fd, &msg, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
     if (r > 0) {
@@ -369,16 +390,21 @@ fn sendPart(p: *Wire.Part, quantum: usize, comptime stream: bool) Step {
 
 fn recvPart(p: *Wire.Part, comptime stream: bool) Step {
     const hdr = std.mem.asBytes(&p.hdr_in);
-    var iov: [2]std.posix.iovec = undefined;
+    var iov: [if (stream) 3 else 2]std.posix.iovec = undefined;
     var n_iov: usize = 0;
     if (p.got < hdr.len) {
         iov[0] = .{ .base = hdr.ptr + p.got, .len = hdr.len - p.got };
         iov[1] = .{ .base = p.in.ptr, .len = p.in.len };
         n_iov = if (p.in.len > 0) 2 else 1;
-    } else {
+    } else if (p.got < hdr.len + p.in.len) {
         const off = p.got - hdr.len;
         iov[0] = .{ .base = p.in.ptr + off, .len = p.in.len - off };
         n_iov = 1;
+    }
+    if (stream) {
+        const off = p.got -| (hdr.len + p.in.len);
+        iov[n_iov] = .{ .base = std.mem.asBytes(&p.sum_in)[off..].ptr, .len = 8 - off };
+        n_iov += 1;
     }
     var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = n_iov, .control = null, .controllen = 0, .flags = 0 };
     const r = if (stream) c.readv(p.fd, &iov, @intCast(n_iov)) else recvmsg(p.fd, &msg, linux.MSG.DONTWAIT);
@@ -564,6 +590,24 @@ test "nonblocking USB4STREAM readv/writev carries framed and striped payloads ac
     }
     const bad = try runPairIo(1, &.{4096}, &.{1}, &.{4096}, &.{2}, opt, true);
     for (bad) |p| try testing.expectEqual(@as(?Error, error.Mismatch), p.result);
+}
+
+test "a damaged USB4STREAM payload poisons the wire despite a valid header" {
+    var pair: [2]c.fd_t = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0, &pair) != 0) return error.SocketFailed;
+    defer _ = c.close(pair[1]);
+    var w = Wire.fromFds(0, pair[0..1], test_epoch, test_opt);
+    defer w.close(std.time.ns_per_s);
+    w.stream = true;
+    const hdr: Header = .{ .magic = magic, .version = version, .flags = 1, .epoch = test_epoch, .seq = 1, .bytes = 3, .site = 42, .rank = 1, .part = 0, .parts = 1 };
+    const sum = std.hash.XxHash3.hash(1, "abc");
+    try sendAll(pair[1], std.mem.asBytes(&hdr));
+    try sendAll(pair[1], "abd");
+    try sendAll(pair[1], std.mem.asBytes(&sum));
+    var buf: [3]u8 = undefined;
+    try testing.expectError(error.Mismatch, w.exchange(42, "xyz", &buf));
+    try testing.expectEqualStrings("USB4STREAM payload checksum mismatch", std.mem.sliceTo(&w.why, 0));
+    try testing.expectError(error.Mismatch, w.exchange(43, "xyz", &buf));
 }
 
 test "a quiet USB4STREAM peer times out rather than blocking on readv" {
