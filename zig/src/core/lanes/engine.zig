@@ -96,7 +96,7 @@ pub const Engine = struct {
     }
 
     /// A stream whose prompt is in takes its first token and joins the rounds.
-    fn enter(e: *Engine, s: *Stream) !void {
+    pub fn enter(e: *Engine, s: *Stream) !void {
         if (s.isCancelled()) { // cancelled in its last chunk: no first token
             e.backend.release(s);
             return error.Cancelled;

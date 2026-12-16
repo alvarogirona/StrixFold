@@ -56,6 +56,7 @@ pub const LaneHost = struct {
     finish_until: ?i96 = null,
     context_batch: bool = false,
     admit_budget_ns: u64 = 0, // zero preserves drain-all admission
+    pack_prompts: bool = false,
     finish_rounds: u32 = 0,
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
@@ -443,6 +444,23 @@ pub const LaneHost = struct {
             h.finish(job, .failed, "out of memory");
             return true;
         };
+        if (h.pack_prompts and h.core.backend.vtable.prefill_pair != null and h.core.log == null and
+            h.admitted.items.len < h.info_.lanes and job.request.images.len == 0 and
+            job.request.structure == null and h.queued.items.len != 0)
+        {
+            const second = h.queued.items[0];
+            if (second.request.images.len == 0 and second.request.structure == null and
+                second.request.background == job.request.background and next == 0)
+            {
+                h.admitted.append(h.gpa, second) catch {
+                    h.unlock();
+                    return h.admit(job, h.sliceNs());
+                };
+                _ = h.queued.orderedRemove(0);
+                h.unlock();
+                return h.admitPair(.{ job, second });
+            }
+        }
         h.unlock();
         return h.admit(job, h.sliceNs());
     }
@@ -526,19 +544,29 @@ pub const LaneHost = struct {
         return r.prompt.len - store.peekSealed(r.prompt, &.{}, r.chunks);
     }
 
-    /// An admitted job's stream and its prompt pass for budget_ns (a whole pass for a cut-in).
-    fn admit(h: *LaneHost, job: *Job, budget_ns: u64) bool {
+    fn prepare(h: *LaneHost, job: *Job, borrow: bool) !void {
         const r = job.request;
         var reuse: lanes.stream.Reuse = .{};
-        // the entry stays alive until the backend restores it: nothing keeps between here and this stream's own pass
-        if (h.cache) |store| if (job.cacheable()) if (h.lookup(store, job)) |l| {
-            job.entry = l.entry;
+        if (h.cache) |store| if (job.cacheable()) {
+            if (borrow) {
+                h.cache_lock.lockUncancelable(h.io);
+                defer h.cache_lock.unlock(h.io);
+                job.entry = store.peekEntry(r.prompt, &.{}, r.chunks);
+            } else if (h.lookup(store, job)) |l| {
+                job.entry = l.entry;
+                job.marks = l.marks;
+                reuse.hook = .{ .ptr = job, .at = Job.kept };
+                reuse.marks = l.marks;
+            } else |_| {}
             job.kept0 = store.counts.kept;
-            job.marks = l.marks;
-            reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
-        } else |_| {};
-        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
-        job.stream = lanes.Stream.init(h.gpa, .{
+            if (job.entry) |entry| {
+                reuse.saved = entry.saved;
+                reuse.at = entry.at;
+            }
+        };
+        job.proposer = try lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match });
+        errdefer job.proposer.deinit();
+        job.stream = try lanes.Stream.init(h.gpa, .{
             .id = "request",
             .prompt = r.prompt,
             .max_new = r.max_tokens,
@@ -558,15 +586,49 @@ pub const LaneHost = struct {
             .cache_key = job.key orelse &.{},
             .cache_spans = job.spans,
             .structure = r.structure,
-        }) catch {
-            job.proposer.deinit();
-            return h.drop(job, "out of memory");
-        };
+        });
         job.started = true;
-        const began = std.Io.Clock.awake.now(h.io).toNanoseconds();
-        job.began = began;
+        job.began = std.Io.Clock.awake.now(h.io).toNanoseconds();
+    }
+
+    fn admitPair(h: *LaneHost, jobs: [2]*Job) bool {
+        for (jobs) |job| h.prepare(job, true) catch |err| {
+            for (jobs) |j| _ = h.drop(j, h.words(err));
+            return true;
+        };
+        const backend = h.core.backend;
+        const ok = backend.vtable.prefill_pair.?(backend.ptr, .{ &jobs[0].stream, &jobs[1].stream }) catch |err| {
+            for (jobs) |j| _ = h.drop(j, h.words(err));
+            return true;
+        };
+        if (!ok) {
+            // Return both borrows before the next ordinary lookup can evict one.
+            _ = h.putBack(jobs[1]);
+            const first = jobs[0];
+            h.core.discard(&first.stream);
+            first.entry = null;
+            first.stream.deinit(h.gpa);
+            first.proposer.deinit();
+            first.started = false;
+            return h.admit(first, h.sliceNs());
+        }
+        for (jobs) |job| job.reported();
+        for (jobs) |job| {
+            h.core.enter(&job.stream) catch |err| {
+                _ = h.failedPass(job, err);
+                continue;
+            };
+            _ = h.entered(job, true);
+        }
+        return true;
+    }
+
+    /// An admitted job's stream and its prompt pass for budget_ns (a whole pass for a cut-in).
+    fn admit(h: *LaneHost, job: *Job, budget_ns: u64) bool {
+        const r = job.request;
+        h.prepare(job, false) catch |err| return h.drop(job, h.words(err));
         const cut = h.filling != null;
-        if (!cut and h.loneFits(job)) return h.runLone(job, began);
+        if (!cut and h.loneFits(job)) return h.runLone(job, job.began);
         const done = h.core.fillStream(&job.stream, budget_ns, true) catch |e| return h.failedPass(job, e);
         if (!done) {
             if (cut) return h.drop(job, "a cut-in's prompt pass paused");

@@ -212,6 +212,7 @@ const Host = struct {
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
         if (getenv("TF_DS_CONTEXT_BATCH")) |v| h.host.context_batch = std.mem.eql(u8, v, "1");
         if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
+        if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;
@@ -241,6 +242,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .prefill_pair = if (v.prefill_pair != null) struct {
+                fn f(p: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair);
                 }
             }.f else null,
             .first = struct {

@@ -155,7 +155,7 @@ fn topTwo(row: []const f32) [2]struct { u32, f32 } {
 pub var logits_dump: ?[]const u8 = null;
 
 /// Rank 0's primitives to rank 1 (kind u8, step u64, fields little-endian); 10-15 are sf-disk's, sent with " disk=1".
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, disk_sync = 10, disk_save = 11, disk_drop = 12, disk_load = 13, disk_outcome = 14, disk_rows = 15, fill_pause = 16, fill_end = 17, fill_resume = 18, fill_pair = 19 };
 
 /// A frame being written.
 pub const Wire = struct {
@@ -856,6 +856,7 @@ pub const Lanes = struct {
         return .{ .ptr = self, .vtable = &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .prefill_pair = prefillPairFn,
             .first = firstFn,
             .queue = queueFn,
             .read = readFn,
@@ -941,6 +942,52 @@ pub const Lanes = struct {
             ended(err);
             return err;
         };
+    }
+
+    fn prefillPairFn(ptr: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
+        return of(ptr).prefillPair(pair) catch |err| {
+            ended(err);
+            return err;
+        };
+    }
+
+    fn prefillPair(self: *Lanes, pair: [2]*lanes.Stream) !bool {
+        const m = self.m;
+        if (self.fill != null or self.held != null or self.prof != null) return false;
+        for (pair) |s| {
+            if (s.images.len != 0 or s.structure != null or s.isCancelled() or
+                !m.packable(s.reuse.at, s.prompt_len) or
+                s.prompt_len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return false;
+        }
+        // The ordinary begin frames reserve disjoint extents, restore each slot
+        // and give the follower both sequences. No marks exist within either pass.
+        var inputs: [2]Model.PackedInput = undefined;
+        for (pair, &inputs) |s, *p| {
+            if (s.reuse.saved) |saved| {
+                if (self.refusal(@ptrCast(@alignCast(saved)), s.prompt_len) != null) return false;
+            }
+            self.fillStart(s) catch |err| switch (err) {
+                error.ContextFull, error.NoFreeSlot => return false,
+                else => return err,
+            };
+            const f = self.fill.?;
+            self.closeFill();
+            if (f.start != s.reuse.at or s.isCancelled()) return false;
+            p.* = .{ .seq = self.seqs[f.slot].items, .slot = f.slot, .base = f.base, .from = f.start };
+        }
+        if (try self.begin(.fill_pair)) {
+            for (inputs) |p| {
+                try self.wire.int(self.gpa, u32, @intCast(p.slot));
+                try self.wire.int(self.gpa, u64, p.base);
+                try self.wire.int(self.gpa, u64, p.from);
+            }
+            try self.flush();
+        }
+        try m.fillPair(inputs);
+        for (pair, [_]u64{ m.ch.head_g, m.ch2.?.head_g }) |s, src|
+            try self.drawPrompt(s, try m.readPromptHead(src));
+        std.log.info("lanes: packed prefill {d}+{d} rows", .{ inputs[0].seq.len - inputs[0].from, inputs[1].seq.len - inputs[1].from });
+        return true;
     }
 
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
@@ -1230,7 +1277,14 @@ pub const Lanes = struct {
             }
         }
         if (!f.head) return error.NoPromptLogits;
-        const logits = try m.promptLogitsHost();
+        try self.drawPrompt(s, try m.promptLogitsHost());
+        self.closeFill();
+        return true;
+    }
+
+    fn drawPrompt(self: *Lanes, s: *lanes.Stream, logits: []const f32) !void {
+        const m = self.m;
+        const len = s.prompt_len;
         if (logits_sha or logits_dump != null) {
             var dg: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(logits), &dg, .{});
@@ -1252,8 +1306,6 @@ pub const Lanes = struct {
             break :blk try drawAllowed(c, logits, len, s.sampling);
         } else try draw(logits, len, s.sampling);
         l.first = self.take(token);
-        self.closeFill();
-        return true;
     }
 
     /// The pass's next chunk as rank 1 hears it: after a cut-in fill_resume first, then the chunk's frame.
@@ -2081,7 +2133,7 @@ fn inPass(kind: Kind) bool {
     return switch (kind) {
         .fill_chunk, .fill_images, .snap_save, .snap_restore, .snap_drop, .fill_pause, .fill_resume => true,
         .disk_save, .disk_drop, .disk_load, .disk_outcome, .disk_rows => true, // (sf-disk's, sent within a pass)
-        .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end => false,
+        .fill_begin, .verify, .pass, .done, .disk_sync, .fill_end, .fill_pair => false,
     };
 }
 
@@ -2545,6 +2597,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             16 => .fill_pause,
             17 => .fill_end,
             18 => .fill_resume,
+            19 => .fill_pair,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2560,6 +2613,18 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
+            },
+            .fill_pair => {
+                var inputs: [2]Model.PackedInput = undefined;
+                for (&inputs) |*p| {
+                    const k = try r.int(u32);
+                    if (k >= m.streams) return error.BadFrame;
+                    const base = try r.int(u64);
+                    const from = try r.int(u64);
+                    p.* = .{ .slot = k, .base = base, .from = from, .seq = seqs[k].items };
+                }
+                try r.end();
+                m.fillPair(inputs) catch |err| try refused(m, err);
             },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);

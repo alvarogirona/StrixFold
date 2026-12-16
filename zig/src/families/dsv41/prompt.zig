@@ -1152,6 +1152,17 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    try routePrompt(e, ch, li);
+    const lay = e.w.layers[li];
+    if (two2d(e)) |t| {
+        if (lay.shared != null) return error.NotPortedYet;
+        return t.experts(e, ch, lay);
+    }
+    try routedPrompt(e, ch, li, ch.n, ch.moeOut(e));
+    try addShared(e, ch, li);
+}
+
+fn routePrompt(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1175,10 +1186,13 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     ch.route_in = if (n <= tri.decode_rows) ch.gl else ch.logits;
     ch.route_kc = kc;
     try routeSpans(e, ch, lay, shared_id, sl, kc);
-    if (two2d(e)) |t| {
-        if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
-        return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
-    }
+}
+
+fn routedPrompt(e: *const Engine, ch: *Chunk, li: usize, n: usize, out: u64) !void {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const d = c.hidden;
+    const sl = e.slots();
     var pick = ch.pick;
     var wts = ch.wts;
     var xsd = ch.xsd;
@@ -1193,12 +1207,35 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
     if (n < exl3_experts.exact_rows) {
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit);
     } else {
-        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+fn addShared(e: *const Engine, ch: *Chunk, li: usize) !void {
+    if (e.w.layers[li].shared) |sh| try sharedExpert(e, ch, sh, ch.x, ch.n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+/// Pack only the row-independent routed experts. Preserve the two gate and shared
+/// projection shapes (in particular the 128-row grouped/GEMM boundary).
+pub fn moePair(e: *const Engine, pair: [2]*Chunk, li: usize) !void {
+    const a, const b = pair;
+    const n = a.n + b.n;
+    if (n > a.cap or @min(a.n, b.n) < exl3_experts.exact_rows or two2d(e) != null)
+        return error.BadPackedRows;
+    for (pair) |ch| try routePrompt(e, ch, li);
+    const d = e.c.hidden;
+    const sl = e.slots();
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.x + a.n * d * 2, b.x, b.n * d * 2);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.pick + a.n * sl * 4, b.pick, b.n * sl * 4);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.wts + a.n * sl * 4, b.wts, b.n * sl * 4);
+    // pm is separate from the in-place HIP rank blocks in gm.
+    try routedPrompt(e, a, li, n, a.pm);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.moeOut(e), a.pm, a.n * d * 4);
+    try gpu.copyD2DAsync(e.d, e.s.handle, b.moeOut(e), a.pm + a.n * d * 4, b.n * d * 4);
+    for (pair) |ch| try addShared(e, ch, li);
 }
 
 /// TF_DS_PF_HIST=1 (debug: synchronizes after every prompt MoE, so never in a timed run): each prompt chunk's routed

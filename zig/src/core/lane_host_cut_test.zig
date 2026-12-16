@@ -474,6 +474,56 @@ test "a cut-in's size is the prompt past the longest state it would resume" {
     try std.testing.expect(!host.warmReady(&warm));
 }
 
+test "paired admission delivers two independent replies or retries the pair in FIFO order" {
+    const gpa = std.testing.allocator;
+    const Pair = struct {
+        var accept: bool = false;
+        var calls: usize = 0;
+        fn run(ctx: *anyopaque, streams: [2]*lanes.Stream) anyerror!bool {
+            calls += 1;
+            const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqual(short.len, streams[0].prompt_len);
+            try std.testing.expectEqual(later.len, streams[1].prompt_len);
+            if (!accept) return false;
+            for (streams) |s| try fake.backend().prefill(s);
+            return true;
+        }
+    };
+    for ([_]bool{ false, true }) |accept| {
+        Pair.accept = accept;
+        Pair.calls = 0;
+        var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+        defer cfg.deinit(gpa);
+        var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 1 };
+        defer target.deinit();
+        var q: Seen = .{ .target = &target };
+        defer for (&q.tokens) |*t| t.deinit(gpa);
+        target.prefill_hook = Seen.hook;
+        target.prefill_hook_ctx = &q;
+        var clock: lanes.fake.FixedClock = .{};
+        var backend = target.backend();
+        var table = backend.vtable.*;
+        table.prefill_pair = Pair.run;
+        backend.vtable = &table;
+        var core = lanes.Engine.init(gpa, &cfg, backend, clock.clock());
+        defer core.deinit();
+        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+        host.pack_prompts = true;
+        q.e = host.engine();
+        const sink: api.Sink = .{ .ctx = &q, .event = Seen.event };
+        try q.e.submit(3, &q.short_request, sink);
+        try q.e.submit(4, &q.later_request, sink);
+        try host.start();
+        defer host.stop();
+        for ([_]usize{ 3, 4 }) |id| {
+            try std.testing.expectEqual(Reason.length, q.waitDone(id).?);
+            try std.testing.expectEqual(4, q.count(id));
+        }
+        try std.testing.expectEqual(1, Pair.calls);
+        try std.testing.expectEqual([2]usize{ short.len, later.len }, q.order);
+    }
+}
+
 test "admission budget gives a live stream a round before another whole short pass" {
     const gpa = std.testing.allocator;
     const Probe = struct {

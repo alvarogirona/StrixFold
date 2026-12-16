@@ -164,11 +164,17 @@ pub const Store = struct {
 
     /// Where findSealed would resume at most, without asking the family or changing the store (another thread's hint).
     pub fn peekSealed(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) u32 {
-        var at: u32 = 0;
-        for (s.entries.items) |e| if (e.at > at and s.holds(e, prompt, spans, starts)) {
-            at = e.at;
+        return if (s.peekEntry(prompt, spans, starts)) |e| e.at else 0;
+    }
+
+    /// Borrow until the next store mutation. Unlike lookup, never reserve
+    /// space or evict another member of an in-progress prompt pair.
+    pub fn peekEntry(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) ?*Entry {
+        var best: ?*Entry = null;
+        for (s.entries.items) |e| if ((best == null or e.at > best.?.at) and s.holds(e, prompt, spans, starts)) {
+            best = e;
         };
-        return at;
+        return best;
     }
 
     /// Whether `e` is a prefix of `prompt` it may resume, with the seal of `prompt`'s pictures (the family not asked).

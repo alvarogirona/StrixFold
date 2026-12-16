@@ -64,8 +64,8 @@ pub fn tailEnd(replay: usize) usize {
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
 /// 8 since verify carries the round's head mode (TF_DS_HEAD_ARGMAX); 9 since it also carries the sampled round's
-/// candidate count.
-pub const frame_protocol = 9;
+/// candidate count; 10 adds a pair of independent final prompt chunks.
+pub const frame_protocol = 10;
 
 /// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
@@ -1134,6 +1134,99 @@ pub const Model = struct {
         return if (up > 0 and up <= hi) up else null;
     }
 
+    pub const PackedInput = struct {
+        seq: []const i32,
+        slot: usize,
+        base: usize,
+        from: usize,
+    };
+
+    // Neither request may need a split, checkpoint, disk write or second chunk.
+    // Keep routed experts on the prompt path before and after the replay cut.
+    pub fn packable(m: *const Model, from: usize, len: usize) bool {
+        if (gpu.backend != .hip or m.world != 2 or m.split_min != 256 or m.ch2 == null or
+            m.cfg.window != 128 or m.phase_timer or m.window_dir != null or from >= len) return false;
+        const n = len - from;
+        if (n < 64 or n >= 512 or from % tail_rows != 0 or from % chunk_rows + n > chunk_rows) return false;
+        if (m.adaptive & 3 != 0 or (m.adaptive & 8 != 0 and tailEnd(len -| m.cfg.window) > from)) return false;
+        return from == 0 or n >= m.cfg.window;
+    }
+
+    /// Two independent prompt chunks. Only the routed expert pass shares rows;
+    /// all recurrent state, compressor offsets, attention and draft rings stay local.
+    pub fn fillPair(m: *Model, inputs: [2]PackedInput) !void {
+        const e = &m.eng;
+        const c = e.c;
+        if (inputs[0].slot == inputs[1].slot) return error.BadSlot;
+        for (inputs) |p| if (!m.packable(p.from, p.seq.len) or p.base > m.pool_cap or
+            p.seq.len > m.pool_cap - p.base) return error.BadPackedRows;
+        m.joinAhead();
+        const pair = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
+        var views: [2]prompt.Caches = undefined;
+        var shared: [2]prompt.Shared = .{ .{}, .{} };
+        const positions = [2][]i64{ m.host_pos[0..1024], m.host_pos[1024..] };
+        for (inputs, pair, positions, &views) |p, ch, pos, *v| {
+            v.* = try m.caches.view(e, p.slot, p.base);
+            ch.spans = &.{};
+            const ids = p.seq[p.from..];
+            for (ids, 0..) |id, j| m.ids64[j] = id;
+            try prompt.begin(e, ch, m.ids64[0..ids.len], p.from, pos);
+        }
+        // Never consume another prompt's read-ahead based only on equal offsets.
+        if (m.eh) |*eh| eh.ahead_ready = .{ false, false };
+        const cut = c.layers / 2;
+        for (0..c.layers) |li| {
+            for (inputs, pair, positions, &views, &shared) |p, ch, pos, *v, *sh| {
+                const replay = p.seq.len -| c.window;
+                if (li == cut and !try prompt.replayCut(e, ch, v, sh, li, replay, pos)) return error.NoPromptLogits;
+                if (e.w.layers[li].engram_wkv != null)
+                    try m.applyEngram(ch, li, p.seq, m.halfEngram(p.from));
+                try prompt.attnMixes(e, ch, li);
+                if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                const ring = m.rings[li] + p.slot * e.ringBytes();
+                try prompt.attention(e, ch, v, sh, li, ring, if (li >= cut) replay else 0, li == cut);
+                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                try prompt.ffnMixes(e, ch, li);
+            }
+            try prompt.moePair(e, pair, li);
+            for (pair) |ch| {
+                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                prompt.endLayer(ch);
+            }
+        }
+        for (inputs, pair) |p, ch| {
+            try prompt.head(e, ch);
+            try m.absorbPrompt(ch, p.slot);
+        }
+    }
+
+    fn halfEngram(m: *Model, start: usize) bool {
+        return m.adaptive & 8 != 0 and start % chunk_rows != 0 and
+            m.split_zip and m.ptimer == null and prompt.engramHalves(&m.eng);
+    }
+
+    fn applyEngram(m: *Model, ch: *prompt.Chunk, li: usize, seq: []const i32, halves: bool) !void {
+        const e = &m.eng;
+        const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+        if (!halves) return prompt.engramApply(e, ch, eh, li, seq);
+        var tq = try prompt.engramRows(e, ch, eh, li, seq, true, true);
+        inline for (0..2) |phase| {
+            const x = prompt.engramXchg(e, ch, li, phase);
+            try e.comm.allGather(.at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype, e.s);
+            if (phase == 0) try prompt.engramSum(e, ch, li);
+        }
+        try prompt.engramGate(e, ch, eh, li, .halves, &tq);
+    }
+
+    fn absorbPrompt(m: *Model, ch: *prompt.Chunk, slot: usize) !void {
+        const e = &m.eng;
+        if (m.dr) |*dr| {
+            const dw = e.c.hidden;
+            for (0..e.c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+            try dr.absorb(e, ch, &m.dpool.?, slot, dr.at, ch.n, ch.start);
+        }
+    }
+
     /// fillChunk on one Chunk (m.ch), every gather in place.
     fn fillWhole(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         const e = &m.eng;
@@ -1174,8 +1267,7 @@ pub const Model = struct {
         }
         // A short remainder of a split prompt was originally projected in
         // column halves. The full-width Engram path can change bf16 results.
-        const tail_halves = m.adaptive & 8 != 0 and start % chunk_rows != 0 and
-            m.split_zip and m.ptimer == null and prompt.engramHalves(e);
+        const tail_halves = m.halfEngram(start);
         const overlap = !tail_halves and m.adaptive & 4 != 0 and n >= 128 and ch.spans.len == 0 and !m.phase_timer and
             m.split_zip and m.eh != null and prompt.engramHalves(e);
         var posted: ?usize = null;
@@ -1200,15 +1292,7 @@ pub const Model = struct {
                     ahead = null;
                 }
                 if (eh.ahead_err) |err| return err;
-                if (tail_halves) {
-                    var tq = try prompt.engramRows(e, ch, eh, li, seq, true, true);
-                    inline for (0..2) |phase| {
-                        const x = prompt.engramXchg(e, ch, li, phase);
-                        try e.comm.allGather(.at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype, e.s);
-                        if (phase == 0) try prompt.engramSum(e, ch, li);
-                    }
-                    try prompt.engramGate(e, ch, eh, li, .halves, &tq);
-                } else try prompt.engramApply(e, ch, eh, li, seq);
+                try m.applyEngram(ch, li, seq, tail_halves);
                 try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
@@ -1239,12 +1323,7 @@ pub const Model = struct {
         try m.dumpWindow(ch, seq);
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
-        if (m.dr) |*dr| {
-            // its taps (the tap layers side by side) into the slot's drafter rings
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
-        }
+        try m.absorbPrompt(ch, m.fill_slot);
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
         // The profile (--profile 2) times a chunk to its end, so it alone waits.
@@ -1451,11 +1530,7 @@ pub const Model = struct {
         try prompt.head(e, ch);
         // the prompt's logits where promptLogits reads them
         try gpu.copyD2DAsync(e.d, e.s.handle, m.ch.head_g, ch.head_g, e.world * e.w.head.n * 4);
-        if (m.dr) |*dr| {
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
-        }
+        try m.absorbPrompt(ch, m.fill_slot);
         return true;
     }
 
@@ -1739,10 +1814,14 @@ pub const Model = struct {
 
     /// The prompt's logits on the host (after a fill's last chunk).
     pub fn promptLogitsHost(m: *Model) ![]const f32 {
+        return m.readPromptHead(m.ch.head_g);
+    }
+
+    pub fn readPromptHead(m: *Model, src: u64) ![]const f32 {
         const d = m.ctx.d;
         try m.stream.synchronize();
         try m.coll.check();
-        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), m.ch.head_g);
+        try gpu.copyD2H(d, std.mem.sliceAsBytes(m.logits[0..m.vocab]), src);
         return m.logits[0..m.vocab];
     }
 
