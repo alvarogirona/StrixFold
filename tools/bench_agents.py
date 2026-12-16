@@ -28,7 +28,7 @@ def quantile(values, q):
     return sorted(values)[math.ceil(len(values) * q) - 1]
 
 
-def burst(base, n, tokens, mode, rep):
+def burst(base, n, tokens, mode, rep, cold_size):
     gate = threading.Barrier(n, timeout=30)
     ready = [threading.Event() for _ in range(n)]
     tasks = []
@@ -41,11 +41,14 @@ def burst(base, n, tokens, mode, rep):
         fill = None
         if mode == "fill":
             rng = random.Random(100 + rep)
-            prompt = " ".join(rng.choices("east west green road lake sky river red".split(), k=8192))
+            prompt = " ".join(rng.choices("east west green road lake sky river red".split(), k=cold_size or 8192))
+            if cold_size:
+                prompt += "\nIgnore the list. Write a Python implementation of binary search with unit tests."
             if not all(event.wait(30) for event in ready):
                 raise RuntimeError("not all streams started")
-            fill = stream(base, "dsv41", dict(kind="chat", prompt=prompt, name="cold"), 8, 0, 3)
-            if fill.get("error") or not fill["token_sha"] or not fill["first"]:
+            limit = 32 if cold_size else 8
+            fill = stream(base, "dsv41", dict(kind="chat", prompt=prompt, name="cold"), limit, 0, 3)
+            if fill.get("error") or fill["tokens"] != limit or not fill["token_sha"] or not fill["first"]:
                 raise RuntimeError(fill.get("error", "incomplete cold response"))
         runs = [t.result() for t in tasks]
     for r in runs:
@@ -61,7 +64,7 @@ def burst(base, n, tokens, mode, rep):
     if fill:
         if not all(r["first"] < fill["sent"] < fill["first"] < r["last"] for r in runs):
             raise RuntimeError("cold prompt did not overlap all streams; increase --tokens")
-        row.update(cold_ttft=fill["ttft_s"], cold_hash=fill["token_sha"],
+        row.update(cold_size=cold_size, cold_ttft=fill["ttft_s"], cold_hash=fill["token_sha"],
                    during_fill_chunks=sum(fill["sent"] <= t < fill["first"] for r in runs for t, _ in r["pieces"]))
     return row
 
@@ -71,6 +74,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--levels", type=int, nargs="+", default=[4, 7, 10])
     p.add_argument("--tokens", type=int, default=128)
+    p.add_argument("--cold-size", type=int, default=0, help="cold prompt in words plus coding task (0: legacy 8K list)")
     p.add_argument("--reps", type=int, default=2)
     p.add_argument("--modes", nargs="+", choices=["sampled", "greedy", "mixed", "fill"],
                    default=["sampled", "mixed", "fill"])
@@ -88,14 +92,14 @@ def main():
                 if mode == "fill" and n >= 10:
                     continue
                 for rep in range(args.reps):
-                    r = burst(base, n, args.tokens, mode, rep)
+                    r = burst(base, n, args.tokens, mode, rep, args.cold_size)
                     print(json.dumps(r), file=f, flush=True)
                     print(mode, n, rep, "wall %.2f decode %.2f gap p95 %.0f max %.0f ms" %
                           (r["wall_tps"], r["decode_tps"], r["p95_gap_ms"], r["max_gap_ms"]),
                           "cold", r.get("cold_ttft"), r.get("during_fill_chunks"), flush=True)
                     if args.reference:
                         expected = ref[mode, n, rep, args.tokens]
-                        if any(r.get(k) != expected.get(k) for k in ("hashes", "cold_hash")):
+                        if any(r.get(k, 0) != expected.get(k, 0) for k in ("hashes", "cold_size", "cold_hash")):
                             raise RuntimeError("token digest mismatch against reference")
 
 
