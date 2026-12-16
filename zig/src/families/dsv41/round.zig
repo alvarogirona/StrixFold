@@ -242,6 +242,7 @@ pub const Round = struct {
     r: usize = 0,
     bucket: usize = 0,
     context_batch: bool = false,
+    ordered_experts: bool = false,
     glue: u64, // int64 [glue_n, max_rows]
     // RoundDecoder.inputs: one int64 buffer of five rows (ids, positions, slots, the extent's base and end). The
     // served [5, R] puts the positions R * 8 bytes in, 16-byte aligned at even R only. Here each row is R rounded up
@@ -405,6 +406,8 @@ pub const Round = struct {
         rd.clk = 0;
         rd.bucket = 0;
         rd.context_batch = false;
+        rd.ordered_experts = gpu.backend == .hip and !gpu.features.pdl and
+            if (std.c.getenv("TF_DS_ORDERED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         rd.has_cand = false;
         rd.kk = 0;
         rd.glue = try a.take(glue_n * max_rows * 8); // glue rows at max_rows apart
@@ -1063,6 +1066,15 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     // the shared expert's id, in every row's last slot: the table's last entry, or past it when it runs alone
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - @intFromBool(lay.shared == null), rd.pick, rd.mw, R, c.experts, sl);
     try rd.mark(e, .m_rt);
+    // The three HIP launches share e.s, including in captured graphs. No
+    // per-expert publication between gate/up and down is needed without PDL.
+    // Keep both intra-kernel reduction counters and the shared stream join.
+    var xsd = ch.xsd;
+    if (rd.ordered_experts and two2d(e) == null) {
+        xsd.epoch = 0;
+        xsd.ready = 0;
+        xsd.ready_cnt = 0;
+    }
     if (lay.shared) |sh| {
         // the routed slots through the table, then the shared expert: SHARED_OVERLAP runs its gate/up/down on a side
         // stream beside the routed experts and adds its fp32 row buffer after the join (the same add as the served path)
@@ -1080,7 +1092,6 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
             try rd.sjoin.?.record(rd.sside.?);
         }
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
-        var xsd = ch.xsd;
         xsd.slots = sl - 1;
         try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
         if (side) {
@@ -1094,7 +1105,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
