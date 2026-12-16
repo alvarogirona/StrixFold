@@ -60,11 +60,11 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
     if not draft:
         body["draft"] = False
     if temperature > 0:
-        body.update(top_k=20, top_p=0.95)
+        body.update(top_k=item.get("top_k", 20), top_p=0.95)
     if item["kind"] == "chat":
         url = base + "/v1/chat/completions"
         body["messages"] = [{"role": "user", "content": item["prompt"]}]
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["chat_template_kwargs"] = {"enable_thinking": item.get("thinking", False)}
     else:
         url = base + "/v1/completions"
         body["prompt"] = item["prompt"]
@@ -81,6 +81,8 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             chunk = json.loads(line[5:])
+            if "error" in chunk:
+                raise RuntimeError(chunk["error"])
             usage = chunk.get("usage") or usage
             runtime = chunk.get("tensorfold") or runtime
             for choice in chunk.get("choices", []):

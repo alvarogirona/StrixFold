@@ -1,0 +1,102 @@
+"""Repeatable, independent multi-agent bursts. Save token digests, not prompts or outputs."""
+import argparse
+import concurrent.futures
+import json
+import math
+import random
+import statistics
+import threading
+import time
+from pathlib import Path
+
+from bench_concurrent import aggregates, stream
+
+TASKS = (
+    "Build a bounded concurrent FIFO in Go with tests for cancellation.",
+    "Write an RFC for migrating a payments ledger to an append-only schema.",
+    "Explain DNS resolution and negative caching with concrete examples.",
+    "Implement an incremental CSV reader in Rust. Include quoted newlines.",
+    "Derive and implement an algorithm for finding bridges in a graph.",
+    "Write a travel essay contrasting Florence and Kyoto in spring.",
+    "Design a distributed job queue. Analyze what happens after a power outage.",
+    "Describe how a compiler generates SSA, using worked examples.",
+    "Implement a Python parser for ISO dates with property tests.",
+    "Prove the central limit theorem under explicit assumptions.",
+)
+
+
+def quantile(values, q):
+    return sorted(values)[math.ceil(len(values) * q) - 1]
+
+
+def burst(base, n, tokens, mode, rep):
+    gate = threading.Barrier(n, timeout=30)
+    tasks = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n + 1) as pool:
+        for i in range(n):
+            item = dict(kind="chat", prompt=TASKS[i], name=str(i), thinking=mode != "greedy",
+                        top_k=40 if i % 2 else 20)
+            temp = 0 if mode == "greedy" or (mode == "mixed" and i % 3 == 0) else 0.7
+            tasks.append(pool.submit(stream, base, "dsv41", item, tokens, temp, 1214 + i, True, gate))
+        fill = None
+        if mode == "fill":
+            rng = random.Random(100 + rep)
+            prompt = " ".join(rng.choices("east west green road lake sky river red".split(), k=12288))
+            time.sleep(2)
+            fill = stream(base, "dsv41", dict(kind="chat", prompt=prompt, name="cold"), 8, 0, 3)
+            if fill.get("error") or not fill["token_sha"] or not fill["first"]:
+                raise RuntimeError(fill.get("error", "incomplete cold response"))
+        runs = [t.result() for t in tasks]
+    for r in runs:
+        if r.get("error") or r["tokens"] != tokens or not r["token_sha"] or not r["decode_tps"]:
+            raise RuntimeError((r["prompt"], r.get("error"), r["tokens"], r["token_sha"]))
+    elapsed = max(r["last"] for r in runs) - min(r["sent"] for r in runs)
+    gaps = [b[0] - a[0] for r in runs for a, b in zip(r["pieces"], r["pieces"][1:])]
+    row = dict(n=n, mode=mode, rep=rep, tokens=tokens, wall_tps=n * tokens / elapsed,
+               decode_tps=aggregates(runs)["aggregate_tps"], p95_gap_ms=quantile(gaps, .95) * 1000,
+               max_gap_ms=max(gaps) * 1000, last_ttft=max(r["ttft_s"] for r in runs),
+               median_stream=statistics.median(r["decode_tps"] for r in runs),
+               hashes=[r["token_sha"] for r in runs])
+    if fill:
+        if not all(r["first"] < fill["sent"] < fill["first"] < r["last"] for r in runs):
+            raise RuntimeError("cold prompt did not overlap all streams; increase --tokens")
+        row.update(cold_ttft=fill["ttft_s"], cold_hash=fill["token_sha"],
+                   during_fill_chunks=sum(fill["sent"] <= t < fill["first"] for r in runs for t, _ in r["pieces"]))
+    return row
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--levels", type=int, nargs="+", default=[4, 7, 10])
+    p.add_argument("--tokens", type=int, default=128)
+    p.add_argument("--reps", type=int, default=2)
+    p.add_argument("--modes", nargs="+", choices=["sampled", "greedy", "mixed", "fill"],
+                   default=["sampled", "mixed", "fill"])
+    p.add_argument("--reference", type=Path)
+    args = p.parse_args()
+    base = "http://127.0.0.1:18080"
+    ref = {}
+    if args.reference:
+        for line in args.reference.read_text().splitlines():
+            r = json.loads(line)
+            ref[r["mode"], r["n"], r["rep"], r["tokens"]] = r
+    with args.out.open("x") as f:
+        for mode in args.modes:
+            for n in args.levels:
+                if mode == "fill" and n >= 10:
+                    continue
+                for rep in range(args.reps):
+                    r = burst(base, n, args.tokens, mode, rep)
+                    print(json.dumps(r), file=f, flush=True)
+                    print(mode, n, rep, "wall %.2f decode %.2f gap p95 %.0f max %.0f ms" %
+                          (r["wall_tps"], r["decode_tps"], r["p95_gap_ms"], r["max_gap_ms"]),
+                          "cold", r.get("cold_ttft"), r.get("during_fill_chunks"), flush=True)
+                    if args.reference:
+                        expected = ref[mode, n, rep, args.tokens]
+                        if any(r.get(k) != expected.get(k) for k in ("hashes", "cold_hash")):
+                            raise RuntimeError("token digest mismatch against reference")
+
+
+if __name__ == "__main__":
+    main()
