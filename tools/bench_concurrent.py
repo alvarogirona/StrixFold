@@ -91,6 +91,8 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
                 piece = choice.get("text") or delta.get("content") or delta.get("reasoning_content") or ""
                 if piece:
                     pieces.append((time.perf_counter(), len(piece)))
+                    if len(pieces) == 1 and "ready" in item:
+                        item["ready"].set()
     n = int(usage.get("completion_tokens", 0))
     out = {"prompt": item["name"], "seed": seed, "sent": sent, "first": None, "last": None, "tokens": n,
            "pieces": pieces, "ttft_s": None, "decode_tps": None, "token_sha": runtime.get("token_sha")}

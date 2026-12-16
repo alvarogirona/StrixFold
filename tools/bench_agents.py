@@ -6,7 +6,6 @@ import math
 import random
 import statistics
 import threading
-import time
 from pathlib import Path
 
 from bench_concurrent import aggregates, stream
@@ -31,18 +30,20 @@ def quantile(values, q):
 
 def burst(base, n, tokens, mode, rep):
     gate = threading.Barrier(n, timeout=30)
+    ready = [threading.Event() for _ in range(n)]
     tasks = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=n + 1) as pool:
         for i in range(n):
-            item = dict(kind="chat", prompt=TASKS[i], name=str(i), thinking=mode != "greedy",
+            item = dict(kind="chat", prompt=TASKS[i], name=str(i), ready=ready[i], thinking=mode != "greedy",
                         top_k=40 if i % 2 else 20)
             temp = 0 if mode == "greedy" or (mode == "mixed" and i % 3 == 0) else 0.7
             tasks.append(pool.submit(stream, base, "dsv41", item, tokens, temp, 1214 + i, True, gate))
         fill = None
         if mode == "fill":
             rng = random.Random(100 + rep)
-            prompt = " ".join(rng.choices("east west green road lake sky river red".split(), k=12288))
-            time.sleep(2)
+            prompt = " ".join(rng.choices("east west green road lake sky river red".split(), k=8192))
+            if not all(event.wait(30) for event in ready):
+                raise RuntimeError("not all streams started")
             fill = stream(base, "dsv41", dict(kind="chat", prompt=prompt, name="cold"), 8, 0, 3)
             if fill.get("error") or not fill["token_sha"] or not fill["first"]:
                 raise RuntimeError(fill.get("error", "incomplete cold response"))
