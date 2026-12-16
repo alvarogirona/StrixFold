@@ -1589,6 +1589,7 @@ pub const Lanes = struct {
         if (sn.at == 0 or sn.at >= len) return .short;
         if (!self.checkpointEnd(sn.at)) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
+        if (sn.at % model.chunk_rows != 0 and len - sn.at <= 128) return .near_end;
         return null;
     }
 
@@ -1726,7 +1727,8 @@ pub const Lanes = struct {
     }
 
     fn checkpointEnd(self: *const Lanes, at: usize) bool {
-        return at % model.chunk_rows == 0 or (self.m.adaptive & 8 != 0 and model.tailEnd(at) == at);
+        return at % model.chunk_rows == 0 or
+            (self.m.adaptive & 8 != 0 and at >= model.tail_min and at % model.tail_rows == 0);
     }
 
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {

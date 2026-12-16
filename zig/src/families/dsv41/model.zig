@@ -51,9 +51,14 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
 pub const tail_rows = 512;
+pub const tail_min = 4 * chunk_rows;
 
 pub fn tailEnd(replay: usize) usize {
-    return if (replay < 4 * chunk_rows) 0 else replay / tail_rows * tail_rows;
+    // At exactly 128 rows the encoder would switch from prompt GEMM to
+    // grouped decode linears. Back up one checkpoint, never the disk grid.
+    if (replay < tail_min) return 0;
+    const aligned = replay / tail_rows * tail_rows;
+    return if (aligned == replay and aligned % chunk_rows != 0) aligned - tail_rows else aligned;
 }
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
@@ -370,6 +375,9 @@ pub const Model = struct {
         m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u4, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.context_batch = if (std.c.getenv("TF_DS_CONTEXT_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
+        // The fine grid and the experimental tail/split reshapers both
+        // claim the same final block. Only combine it with Engram overlap.
+        if (m.adaptive & 8 != 0 and m.adaptive & 3 != 0) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         // TF_DS_HEAD_ARGMAX: the greedy rounds' head exchange (HIP TP2 only; elsewhere the full gather is the only path)
@@ -768,7 +776,8 @@ pub const Model = struct {
         const strict = if (gpu.backend == .hip) m.kit.strict else false;
         var ob: [160]u8 = undefined;
         const order = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer);
-        const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}", .{m.adaptive});
+        const tail_version = if (m.adaptive & 8 != 0) " tail=2" else "";
+        const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}{s}", .{ m.adaptive, tail_version });
         const batch = if (m.context_batch) try std.fmt.bufPrint(ob[order.len + extra.len ..], " context_batch=1", .{}) else "";
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
@@ -1074,7 +1083,9 @@ pub const Model = struct {
         const boundary = start + (chunk_rows - start % chunk_rows);
         const tail = if (m.ch.spans.len == 0) tailEnd(replay) else 0;
         const end = if (tail > start) @min(boundary, tail) else boundary;
-        return if (end <= replay) @min(n, end - start) else n;
+        // A replay spanning a disk boundary must take the same two decoder
+        // calls as the unsliced pass, even after a partial resume.
+        return @min(n, end - start);
     }
 
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
@@ -1161,7 +1172,11 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        const overlap = m.adaptive & 4 != 0 and n >= 128 and ch.spans.len == 0 and !m.phase_timer and
+        // A short remainder of a split prompt was originally projected in
+        // column halves. The full-width Engram path can change bf16 results.
+        const tail_halves = m.adaptive & 8 != 0 and start % chunk_rows != 0 and
+            m.split_zip and m.ptimer == null and prompt.engramHalves(e);
+        const overlap = !tail_halves and m.adaptive & 4 != 0 and n >= 128 and ch.spans.len == 0 and !m.phase_timer and
             m.split_zip and m.eh != null and prompt.engramHalves(e);
         var posted: ?usize = null;
         for (0..c.layers) |li| {
@@ -1185,7 +1200,15 @@ pub const Model = struct {
                     ahead = null;
                 }
                 if (eh.ahead_err) |err| return err;
-                try prompt.engramApply(e, ch, eh, li, seq);
+                if (tail_halves) {
+                    var tq = try prompt.engramRows(e, ch, eh, li, seq, true, true);
+                    inline for (0..2) |phase| {
+                        const x = prompt.engramXchg(e, ch, li, phase);
+                        try e.comm.allGather(.at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype, e.s);
+                        if (phase == 0) try prompt.engramSum(e, ch, li);
+                    }
+                    try prompt.engramGate(e, ch, eh, li, .halves, &tq);
+                } else try prompt.engramApply(e, ch, eh, li, seq);
                 try m.engramAheadNext(li, seq, start, n, &ahead);
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
@@ -1750,7 +1773,7 @@ test "a split keeps the first half encoder-only and both halves within their chu
     try std.testing.expectEqual(@as(?usize, null), Model.splitAt(2048, 900, 1024, 1024)); // the second half cannot fit
 }
 
-test "fine text tails resume on the disk grid without splitting replay" {
+test "fine text tails preserve the reference grid and prompt kernel threshold" {
     var m: Model = undefined;
     m.eng.c = &m.cfg;
     m.cfg.window = 128;
@@ -1758,11 +1781,14 @@ test "fine text tails resume on the disk grid without splitting replay" {
     const base = 4 * chunk_rows;
     m.adaptive = 4;
     try std.testing.expectEqual(@as(usize, 1750), m.passRows(base, base + 1750));
-    for ([_]u4{ 8, 12, 15 }) |flags| {
+    try std.testing.expectEqual(base, tailEnd(base + 512));
+    try std.testing.expectEqual(base + 512, tailEnd(base + 513));
+    for ([_]u4{ 8, 12 }) |flags| {
         m.adaptive = flags;
         for (0..4) |partial| {
             const from = base + partial * tail_rows;
             for (from + 128..from + 2 * chunk_rows + 129) |len| {
+                if (partial != 0 and len == from + 128) continue; // rejected by refusal
                 var start = from;
                 const tail = tailEnd(len - 128);
                 var saved = start == tail;
@@ -1770,9 +1796,10 @@ test "fine text tails resume on the disk grid without splitting replay" {
                     const n = m.passRows(start, len);
                     try std.testing.expect(n > 0 and n <= chunk_rows);
                     const boundary = start + (chunk_rows - start % chunk_rows);
-                    if (boundary <= len - 128) try std.testing.expect(start + n <= boundary);
+                    try std.testing.expect(start + n <= boundary);
+                    if (start % chunk_rows != 0) try std.testing.expect(n > 128);
                     start += n;
-                    if (start != len) try std.testing.expect(start <= len - 128 and start % tail_rows == 0);
+                    if (start != len and start != boundary) try std.testing.expect(start <= len - 128 and start % tail_rows == 0);
                     saved = saved or start == tail;
                 }
                 try std.testing.expect(saved and start == len);
