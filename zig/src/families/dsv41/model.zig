@@ -1570,7 +1570,7 @@ pub const Model = struct {
                 }
             }
         }
-        if (overlap and read != .none) m.read_ready = read else if (m.cand_fell_back) m.read_ready = .logits;
+        if (m.cand_fell_back) m.read_ready = .logits else if (overlap and read != .none) m.read_ready = read;
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 
@@ -1586,7 +1586,8 @@ pub const Model = struct {
         if (R > 1) {
             for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
         }
-        try m.syncStream();
+        try m.stream.synchronize();
+        try m.coll.check();
         try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
     }
 
