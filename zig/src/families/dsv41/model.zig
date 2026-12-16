@@ -237,6 +237,7 @@ pub const Model = struct {
     rd: round.Round,
     context_batch: bool = false,
     pack_wide: bool = false,
+    pack_overlap: bool = false,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
@@ -376,6 +377,8 @@ pub const Model = struct {
         m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u4, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.context_batch = if (std.c.getenv("TF_DS_CONTEXT_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         m.pack_wide = if (std.c.getenv("TF_DS_PACK_WIDE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.pack_overlap = if (std.c.getenv("TF_DS_PACK_OVERLAP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.pack_overlap and !m.pack_wide) return error.BadSetting;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         // The fine grid and the experimental tail/split reshapers both
         // claim the same final block. Only combine it with Engram overlap.
@@ -781,7 +784,7 @@ pub const Model = struct {
         const tail_version = if (m.adaptive & 8 != 0) " tail=2" else "";
         const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}{s}", .{ m.adaptive, tail_version });
         const batch = if (m.context_batch) try std.fmt.bufPrint(ob[order.len + extra.len ..], " context_batch=1", .{}) else "";
-        const wide = if (m.pack_wide) try std.fmt.bufPrint(ob[order.len + extra.len + batch.len ..], " wide_pack=1", .{}) else "";
+        const wide = if (m.pack_wide) try std.fmt.bufPrint(ob[order.len + extra.len + batch.len ..], " wide_pack={d}", .{if (m.pack_overlap) @as(u8, 2) else 1}) else "";
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -1182,10 +1185,27 @@ pub const Model = struct {
         try m.pairPhase(inputs, cuts, false);
     }
 
+    // Both split schedulers alternate A and B. Posting B completes A;
+    // only A's buffers may be consumed until B is retired in turn.
+    const Zip = struct {
+        fn finish(en: *const prompt.Engine, p: *?coll.Coll.Pending) !void {
+            const q = p.* orelse return;
+            p.* = null;
+            try en.comm.gatherEnd(q, en.s);
+        }
+
+        fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
+            try finish(en, p);
+            p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
+        }
+    };
+
     fn pairPhase(m: *Model, inputs: [2]PackedInput, cuts: [2]usize, prefix: bool) !void {
         const e = &m.eng;
         const c = e.c;
         const split = cuts[0] != 0;
+        const overlap = split and m.pack_overlap;
+        var pend: ?coll.Coll.Pending = null;
         const pair = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
         var views: [2]prompt.Caches = undefined;
         var shared: [2]prompt.Shared = .{ .{}, .{} };
@@ -1202,31 +1222,65 @@ pub const Model = struct {
         if (m.eh) |*eh| eh.ahead_ready = .{ false, false };
         const cut = c.layers / 2;
         for (0..c.layers) |li| {
-            if (prefix and li == cut) {
+            if (li == cut) {
                 for (inputs, pair, positions, &views, &shared) |p, ch, pos, *v, *sh| {
-                    if (try prompt.replayCut(e, ch, v, sh, li, p.seq.len - c.window, pos))
-                        return error.SplitPastReplay;
+                    const past = try prompt.replayCut(e, ch, v, sh, li, p.seq.len -| c.window, pos);
+                    try Zip.finish(e, &pend);
+                    if (prefix and past) return error.SplitPastReplay;
+                    if (!prefix and !past) return error.NoPromptLogits;
                 }
-                return;
+                if (prefix) return;
             }
-            for (inputs, pair, positions, &views, &shared) |p, ch, pos, *v, *sh| {
+            const has_engram = e.w.layers[li].engram_wkv != null;
+            var tq: [2]u64 = undefined;
+            if (overlap and has_engram) {
+                const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+                inline for (0..2) |phase| {
+                    for (inputs, pair, &tq) |p, ch, *t| {
+                        if (phase == 0) {
+                            t.* = try prompt.engramRows(e, ch, eh, li, p.seq, true, true);
+                        } else try prompt.engramSum(e, ch, li);
+                        const x = prompt.engramXchg(e, ch, li, phase);
+                        try Zip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                    }
+                }
+            }
+            for (inputs, pair, &views, &shared, &tq) |p, ch, *v, *sh, *t| {
                 const replay = p.seq.len -| c.window;
-                if (li == cut and !try prompt.replayCut(e, ch, v, sh, li, replay, pos)) return error.NoPromptLogits;
-                if (e.w.layers[li].engram_wkv != null)
-                    try m.applyEngram(ch, li, p.seq, if (split) prompt.engramHalves(e) else m.halfEngram(p.from));
+                if (has_engram) {
+                    if (overlap) {
+                        try prompt.engramGate(e, ch, &m.eh.?, li, .halves, t);
+                    } else try m.applyEngram(ch, li, p.seq, if (split) prompt.engramHalves(e) else m.halfEngram(p.from));
+                }
                 try prompt.attnMixes(e, ch, li);
                 if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
                 const ring = m.rings[li] + p.slot * e.ringBytes();
                 try prompt.attention(e, ch, v, sh, li, ring, if (li >= cut) replay else 0, li == cut);
-                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
-                try prompt.ffnMixes(e, ch, li);
+                if (overlap) {
+                    try Zip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                } else {
+                    try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                    try prompt.ffnMixes(e, ch, li);
+                }
             }
-            try prompt.moePair(e, pair, li);
+            // Route A during B's attention transfer. Only the routed GEMM needs both.
             for (pair) |ch| {
-                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                if (overlap) try prompt.ffnMixes(e, ch, li);
+                try prompt.routePrompt(e, ch, li);
+                try Zip.finish(e, &pend);
+            }
+            try prompt.routedPair(e, pair, li);
+            if (!overlap) for (pair) |ch| try prompt.addShared(e, ch, li);
+            for (pair) |ch| {
+                if (overlap) {
+                    // A travels during B's shared expert, B during A's next layer.
+                    try prompt.addShared(e, ch, li);
+                    try Zip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                } else try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
                 prompt.endLayer(ch);
             }
         }
+        try Zip.finish(e, &pend);
         for (inputs, pair) |p, ch| {
             try prompt.head(e, ch);
             try m.absorbPrompt(ch, p.slot);
@@ -1459,12 +1513,6 @@ pub const Model = struct {
         }
         // the one begun gather: the half queued last's
         var pend: ?coll.Coll.Pending = null;
-        const Zip = struct {
-            fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
-                if (p.*) |q| try en.comm.gatherEnd(q, en.s);
-                p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
-            }
-        };
         const cut = c.layers / 2;
         var tq: [2]u64 = .{ 0, 0 }; // a profile's Engram clocks (engramRows to engramGate)
         const halves = prompt.engramHalves(e); // the Engram exchange in two column-half gathers (TP2 on HIP)
@@ -1545,7 +1593,7 @@ pub const Model = struct {
         }
         // A's cut (its layer-cut mixes and kv source: A's own gathered rows only) while B's last MoE gather moves
         const a_past = try prompt.replayCut(e, hs[0], &m.view, &sh[0], cut, replay, m.host_pos[0..s]);
-        if (pend) |q| try e.comm.gatherEnd(q, e.s);
+        try Zip.finish(e, &pend);
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
         if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;
@@ -1960,6 +2008,39 @@ test "a launch identity is one plan token of at most 16 characters" {
     try std.testing.expectEqualStrings("dcaaee0c2178", Model.launchWord("dcaaee0c2178"));
     try std.testing.expectEqualStrings("243b984d1069b190", Model.launchWord("243b984d1069b190e762b3f9eaf12c90"));
     try std.testing.expectEqualStrings("abc", Model.launchWord("abc def"));
+}
+
+test "paired gather pipeline retires one transfer at a time and drains once" {
+    const Fake = struct {
+        active: bool = false,
+        ended: usize = 0,
+        fn start(ptr: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (f.active) return error.CollectiveFailed;
+            f.active = true;
+        }
+        fn stop(ptr: *anyopaque, _: gpu.Stream) coll.Error!void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (!f.active) return error.CollectiveFailed;
+            f.active = false;
+            f.ended += 1;
+        }
+        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    var f: Fake = .{};
+    const vt: coll.Coll.VTable = .{ .all_gather = Fake.start, .abort = Fake.abort, .close = Fake.close, .gather_begin = Fake.start, .gather_end = Fake.stop };
+    const comm: coll.Coll = .{ .ptr = &f, .vtable = &vt, .rank = 0, .world = 2, .capturable = false };
+    var e: prompt.Engine = undefined;
+    e.comm = &comm;
+    var p: ?coll.Coll.Pending = null;
+    for (0..4) |i| {
+        try Model.Zip.next(&e, &p, .at(.prompt_attn, i), 0, 0, 512, .f32);
+        try std.testing.expect(f.active and f.ended == i);
+    }
+    try Model.Zip.finish(&e, &p);
+    try Model.Zip.finish(&e, &p);
+    try std.testing.expect(!f.active and f.ended == 4 and p == null);
 }
 
 test "paired split geometry fits each phase and preserves the replay boundary" {
