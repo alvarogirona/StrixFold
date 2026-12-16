@@ -6,11 +6,12 @@ from pathlib import Path
 from report_sparkdash import load
 
 
-def compare(directory, repeat=False):
-    modes = ("prod", "wide", "overlap")
+def compare(directory, repeat=False, interrupt=False):
+    modes = ("prod", "overlap", "yield") if interrupt else ("prod", "wide", "overlap")
+    prefix = "interrupt" if interrupt else "overlap"
     if repeat:
         modes += ("prod-repeat", "overlap-repeat")
-    runs = {m: load(directory / f"overlap-1214-{m}.jsonl",
+    runs = {m: load(directory / f"{prefix}-1214-{m}.jsonl",
                     lambda r: (r["case"], r["n"], r["rep"])) for m in modes}
     reps = {key[2] for key in runs["prod"]}
     cases = [(case, n) for case in ("cold", "cached") for n in (7, 10)]
@@ -21,6 +22,9 @@ def compare(directory, repeat=False):
         for key, row in rows.items():
             case, n, _ = key
             ref = runs["prod"][key]
+            if interrupt and (not 0 <= row["yields"] <= row["pairs"] or
+                              (row["yields"] > 0) != (mode == "yield")):
+                raise ValueError(f"{mode} {key}: unexpected packed continuation count")
             if (len(row["rows"]) != n or len(row["hashes"]) != n or not all(row["hashes"]) or
                     not row["logits"] or row["overlap_s"] <= 0 or
                     not 0 <= row["pairs"] <= n // 2 or (row["pairs"] == 0) != mode.startswith("prod") or
@@ -32,14 +36,17 @@ def compare(directory, repeat=False):
     def mean(mode, case, n, field):
         return statistics.mean(runs[mode][case, n, rep][field] for rep in reps)
 
-    print("Production / wide / overlap; percent change of overlap from each baseline (first run)")
-    for field in ("mean_ttft_s", "last_ttft_s", "wall_tps", "max_gap_s", "overlap_s", "pairs"):
+    print(" / ".join(modes[:3]), f"; change of {modes[2]} from each baseline ({len(reps)} bursts per case)")
+    fields = ["mean_ttft_s", "last_ttft_s", "wall_tps", "max_gap_s", "overlap_s", "pairs"]
+    if interrupt:
+        fields.append("yields")
+    for field in fields:
         print(field)
         for case, n in cases:
-            prod, wide, overlap = [mean(m, case, n, field) for m in modes[:3]]
-            delta = (f" {overlap / prod - 1:+.1%} / {overlap / wide - 1:+.1%}"
-                     if prod and wide else "")
-            print(f"{case:6} {n:2}: {prod:.2f} / {wide:.2f} / {overlap:.2f}{delta}")
+            prod, base, trial = [mean(m, case, n, field) for m in modes[:3]]
+            delta = (f" {trial / prod - 1:+.1%} / {trial / base - 1:+.1%}"
+                     if prod and base else "")
+            print(f"{case:6} {n:2}: {prod:.2f} / {base:.2f} / {trial:.2f}{delta}")
     if repeat:
         print("Production / overlap; two-run means and change from production")
         for field in ("mean_ttft_s", "last_ttft_s", "wall_tps", "max_gap_s", "overlap_s"):
@@ -54,6 +61,8 @@ def compare(directory, repeat=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--repeat", action="store_true", help="also check reverse-order production and overlap runs")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--repeat", action="store_true", help="also check reverse-order production and overlap runs")
+    group.add_argument("--interrupt", action="store_true", help="compare production with continuous and yielding split pairs")
     args = parser.parse_args()
-    compare(args.directory, args.repeat)
+    compare(args.directory, args.repeat, args.interrupt)
