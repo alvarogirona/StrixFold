@@ -959,6 +959,8 @@ pub const Lanes = struct {
                 !m.packable(s.reuse.at, s.prompt_len) or
                 s.prompt_len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return false;
         }
+        if (Model.pairSplits(.{ pair[0].prompt_len - pair[0].reuse.at, pair[1].prompt_len - pair[1].reuse.at }) == null)
+            return false;
         // The ordinary begin frames reserve disjoint extents, restore each slot
         // and give the follower both sequences. No marks exist within either pass.
         var inputs: [2]Model.PackedInput = undefined;
