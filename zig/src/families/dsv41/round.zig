@@ -1187,6 +1187,16 @@ pub const Graphs = struct {
     eager_every: u64 = 0,
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
+
+    fn keyFor(rows: usize, bucket: usize, stretch_id: u32, head: HeadMode, want: u8, has_head: bool) Key {
+        var key: Key = .{ .rows = @intCast(rows), .bucket = bucket, .stretch = stretch_id };
+        // Only the last stretch executes the vocabulary projection and its exchange.
+        if (has_head) {
+            key.head = @intFromEnum(head);
+            if (head == .candidates or head == .check_candidates) key.want = want;
+        }
+        return key;
+    }
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator) Graphs {
@@ -1279,12 +1289,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
-            // stretches are different graphs (the key), never one replayed for the other
-            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
-            // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
-            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want }, e, rd, ch, cs, rings, &cy, li, end);
+            const key = Graphs.keyFor(R, rd.bucket, sn, rd.head, rd.want, end == w.layers.len and two2d(e) == null);
+            try graphs.?.run(key, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1522,6 +1528,15 @@ test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(4096, 1 << 20));
     try std.testing.expectEqual(@as(usize, 8192), bucketFor(4097, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(5000, 4096));
+}
+
+test "only the final graph specializes on output mode and sampled candidate count" {
+    const key = Graphs.keyFor;
+    try std.testing.expectEqual(key(7, 8192, 0, .argmax, 0, false), key(7, 8192, 0, .candidates, 28, false));
+    const sampled = key(7, 8192, 2, .candidates, 28, true);
+    try std.testing.expect(!std.meta.eql(sampled, key(7, 8192, 2, .argmax, 0, true)));
+    try std.testing.expect(!std.meta.eql(sampled, key(7, 8192, 2, .candidates, 48, true)));
+    try std.testing.expect(!std.meta.eql(sampled, key(7, 8192, 2, .check_candidates, 28, true)));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
