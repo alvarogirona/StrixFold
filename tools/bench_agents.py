@@ -97,7 +97,7 @@ def burst(base, n, tokens, mode, rep, cold_size, histories=None):
             raise RuntimeError("no full-concurrency interval; increase --tokens")
         row.update(prompts=[r["prompt_tokens"] for r in runs], cached=[r["cached_tokens"] for r in runs],
                    ttft=[r["ttft_s"] for r in runs], overlap_s=overlap,
-                   estimated_steady_tps=aggregates(runs)["steady_tps"])
+                   estimated_steady_tps=row["decode_tps"] if n == 1 else aggregates(runs)["steady_tps"])
         if not all(row["cached"]):
             raise RuntimeError("missing cache hit: %s" % row["cached"])
         row["prefilled"] = sum(row["prompts"]) - sum(row["cached"])
