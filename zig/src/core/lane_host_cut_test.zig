@@ -458,6 +458,20 @@ test "a cut-in's size is the prompt past the longest state it would resume" {
     const next = long ++ [_]u32{ 4, 4, 4 }; // the kept conversation's next turn: 15 tokens, 8 of them kept
     try std.testing.expectEqual(@as(usize, next.len - 8), LaneHost.readSize(&store, &.{ .prompt = &next, .max_tokens = 1 }));
     try std.testing.expectEqual(@as(usize, short.len), LaneHost.readSize(&store, &.{ .prompt = &short, .max_tokens = 1 }));
+
+    var host = LaneHost.init(gpa, std.testing.io, undefined, .{ .lanes = 3, .fill_cut_in = 7, .fill_rounds = 3 });
+    host.cache = &store;
+    const warm: @import("engine_api.zig").Request = .{ .prompt = &next, .max_tokens = 64 };
+    host.finish_rounds = 3;
+    try std.testing.expect(!host.warmReady(&warm));
+    host.context_batch = true;
+    try std.testing.expect(host.warmReady(&warm));
+    try std.testing.expect(!host.warmReady(&.{ .prompt = &short, .max_tokens = 64 }));
+    host.finish_rounds = 2;
+    try std.testing.expect(!host.warmReady(&warm));
+    host.finish_rounds = 3;
+    host.info_.fill_cut_in = 6;
+    try std.testing.expect(!host.warmReady(&warm));
 }
 
 /// The turn's kept state: there, none, stale before the turn (its rows gone), or lost at the cut-in's placement.

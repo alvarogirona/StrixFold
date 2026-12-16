@@ -54,6 +54,8 @@ pub const LaneHost = struct {
     // and frees its extent (its kept state then resumes in place) instead of waiting out every queued pass, as the
     // Python lane's fills leave decoding its share
     finish_until: ?i96 = null,
+    context_batch: bool = false,
+    finish_rounds: u32 = 0,
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
@@ -423,17 +425,18 @@ pub const LaneHost = struct {
             h.unlock();
             return false;
         }
+        const next = h.firstReady() orelse {
+            h.unlock();
+            return false;
+        };
         if (h.finish_until) |t| {
-            if (std.Io.Clock.awake.now(h.io).toNanoseconds() < t and h.nearEnd()) {
+            if (std.Io.Clock.awake.now(h.io).toNanoseconds() < t and h.nearEnd() and !h.warmReady(h.queued.items[next].request)) {
                 h.unlock();
                 return false;
             }
             h.finish_until = null;
         }
-        const job = h.queued.orderedRemove(h.firstReady() orelse {
-            h.unlock();
-            return false;
-        });
+        const job = h.queued.orderedRemove(next);
         h.admitted.append(h.gpa, job) catch {
             h.unlock();
             h.finish(job, .failed, "out of memory");
@@ -441,6 +444,16 @@ pub const LaneHost = struct {
         };
         h.unlock();
         return h.admit(job, h.sliceNs());
+    }
+
+    // Let a cached follow-up join after a normal slice of decoding, not
+    // after the full finish grace. Do not reorder or skip the queue head.
+    pub fn warmReady(h: *LaneHost, r: *const Request) bool {
+        const limit = h.info_.fill_cut_in;
+        if (!h.context_batch or h.finish_rounds < h.info_.fill_rounds or limit == 0 or
+            r.images.len != 0 or h.cache == null) return false;
+        const left = h.cutInSize(r);
+        return left < r.prompt.len and left <= limit;
     }
 
     /// Whether the request refused for room still waits (the lock held): until a stream ends, or full_retry.
@@ -601,6 +614,7 @@ pub const LaneHost = struct {
         if (whole and now - job.began >= long_pass_ns) {
             h.lock();
             h.finish_until = now + finish_ns;
+            h.finish_rounds = 0;
             h.unlock();
         }
         if (h.deliver(job)) h.remove(job);
@@ -798,6 +812,7 @@ pub const LaneHost = struct {
                     continue;
                 };
                 stepped = true;
+                if (h.finish_until != null) h.finish_rounds +|= 1;
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
