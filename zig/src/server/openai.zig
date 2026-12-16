@@ -517,7 +517,7 @@ const Run = struct {
         if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
         var sink_state: StreamSink = .{ .run = r, .tools = tools };
         handed = true;
-        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .keep = StreamSink.keep, .sent = &r.sent }, gone) catch |e| {
+        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .keep = StreamSink.keep, .sent = &r.sent, .single_call = r.plan.policy.single }, gone) catch |e| {
             switch (e) {
                 error.Cancelled => return,
                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
@@ -539,10 +539,10 @@ const Run = struct {
             return;
         };
         if (r.v41()) {
-            // the calls once the reply has ended (the reasoning and content streamed as they came)
-            if (r.attachCalls(&reply) catch return) |calls| {
-                r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
-                const deltas = tool_parse.deltas(a, calls) catch return;
+            const calls = r.attachCalls(&reply) catch return;
+            if (calls != null and !reply.tool_calls_streamed) {
+                if (tools) r.prose() catch return;
+                const deltas = tool_parse.deltas(a, calls.?) catch return;
                 for (deltas) |d| r.emit(r.chunk(d, null) catch return) catch return;
             }
         } else if (tools) {
