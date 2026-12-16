@@ -55,6 +55,7 @@ pub const LaneHost = struct {
     // Python lane's fills leave decoding its share
     finish_until: ?i96 = null,
     context_batch: bool = false,
+    admit_budget_ns: u64 = 0, // zero preserves drain-all admission
     finish_rounds: u32 = 0,
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
@@ -584,6 +585,18 @@ pub const LaneHost = struct {
         return h.info_.fill_slice_ns;
     }
 
+    // A series of short, complete passes never reaches fillMore's decode cadence.
+    // Yield to a round between admissions once this budget expires. A pass or
+    // indivisible chunk can overrun it; never sleep just to fill the budget.
+    fn admitReady(h: *LaneHost) void {
+        const budget = h.admit_budget_ns;
+        const began = if (budget != 0) std.Io.Clock.awake.now(h.io).toNanoseconds() else 0;
+        while (h.admitOne()) {
+            if (budget != 0 and h.core.activeCount() > 0 and
+                std.Io.Clock.awake.now(h.io).toNanoseconds() - began >= budget) break;
+        }
+    }
+
     /// The paused pass's next slice (the rest at once when no other stream decodes now).
     fn fillMore(h: *LaneHost, job: *Job) void {
         const done = h.core.fillStream(&job.stream, h.sliceNs(), false) catch |e| {
@@ -785,7 +798,7 @@ pub const LaneHost = struct {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
             if (h.filling == null) {
-                while (h.admitOne()) {}
+                h.admitReady();
             } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
             h.noteLive();
             if (h.core.activeCount() == 0) h.releaseTower(); // cancels may have ended the last stream: idle free

@@ -474,6 +474,41 @@ test "a cut-in's size is the prompt past the longest state it would resume" {
     try std.testing.expect(!host.warmReady(&warm));
 }
 
+test "admission budget gives a live stream a round before another whole short pass" {
+    const gpa = std.testing.allocator;
+    const Probe = struct {
+        fn hook(ctx: *anyopaque, s: *lanes.Stream, _: usize) void {
+            const q: *Seen = @ptrCast(@alignCast(ctx));
+            if (s.prompt_len == short.len) q.began = q.count(1);
+        }
+    };
+    for ([_]u64{ 0, 1 }) |budget| {
+        var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+        defer cfg.deinit(gpa);
+        var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 1 };
+        defer target.deinit();
+        var q: Seen = .{ .target = &target };
+        defer for (&q.tokens) |*t| t.deinit(gpa);
+        target.prefill_hook = Probe.hook;
+        target.prefill_hook_ctx = &q;
+        var clock: lanes.fake.FixedClock = .{};
+        var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer core.deinit();
+        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+        host.admit_budget_ns = budget;
+        q.e = host.engine();
+        const sink: api.Sink = .{ .ctx = &q, .event = Seen.event };
+        const a: Request = .{ .prompt = &decoder, .max_tokens = 20 };
+        try q.e.submit(1, &a, sink);
+        try q.e.submit(3, &q.short_request, sink);
+        try host.start();
+        defer host.stop();
+        try std.testing.expectEqual(Reason.length, q.waitDone(3).?);
+        try std.testing.expectEqual(Reason.length, q.waitDone(1).?);
+        try std.testing.expectEqual(budget != 0, q.began > 1);
+    }
+}
+
 /// The turn's kept state: there, none, stale before the turn (its rows gone), or lost at the cut-in's placement.
 const Turn = enum { kept, none, stale, lost };
 
