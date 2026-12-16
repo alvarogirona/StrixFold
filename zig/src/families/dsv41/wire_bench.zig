@@ -41,8 +41,23 @@ pub fn main(init: std.process.Init) !void {
     const data = if (stream) |*w| w else &control;
     const sizes = [_]usize{ 64, 20480, 122880, 1048576, 4194304 };
     for (if (suite) @as([]const usize, &sizes) else &[_]usize{bytes}) |size| {
-        try measure(a, data, &control, size, reps, suite);
+        measure(a, data, &control, size, reps, suite) catch |err| {
+            std.log.err("rank={d} transport={s} links={d} bytes={d} seq={d} error={t} {s}", .{
+                rank, if (data.stream) "usb4stream" else "tcp", links, size, data.seq, err, std.mem.sliceTo(&data.why, 0),
+            });
+            return err;
+        };
     }
+}
+
+fn checkPayload(w: *const wire.Wire, in: []const u8, want: []const u8) !void {
+    if (std.mem.eql(u8, in, want)) return;
+    const offset = std.mem.indexOfDiff(u8, in, want).?;
+    const chunk = (in.len + w.links - 1) / w.links;
+    std.log.err("rank={d} link={d} first_bad_byte={d} expected={x} got={x}", .{
+        w.rank, offset / chunk, offset, want[offset], in[offset],
+    });
+    return error.BadPayload;
 }
 
 fn measure(a: std.mem.Allocator, w: *wire.Wire, control: *wire.Wire, bytes: usize, reps: usize, verify: bool) !void {
@@ -65,7 +80,7 @@ fn measure(a: std.mem.Allocator, w: *wire.Wire, control: *wire.Wire, bytes: usiz
     try control.exchange(if (w.stream) 0xf0 else 0xf1, &.{}, &.{});
     for (0..20) |_| {
         try w.exchange(0, out, in);
-        if (!std.mem.eql(u8, in, want)) return error.BadPayload;
+        try checkPayload(w, in, want);
     }
     const start = wire.monotonicNs();
     for (times, 0..) |*ns, i| {
@@ -77,10 +92,10 @@ fn measure(a: std.mem.Allocator, w: *wire.Wire, control: *wire.Wire, bytes: usiz
         const tick = wire.monotonicNs();
         try w.exchange(@intCast(i + 1), out, in);
         ns.* = wire.monotonicNs() - tick;
-        if (verify and !std.mem.eql(u8, in, want)) return error.BadPayload;
+        if (verify) try checkPayload(w, in, want);
     }
     const elapsed: f64 = @floatFromInt(wire.monotonicNs() - start);
-    if (!std.mem.eql(u8, in, want)) return error.BadPayload;
+    try checkPayload(w, in, want);
     try control.exchange(0xf2, &.{}, &.{});
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     const bits: f64 = @floatFromInt(bytes * reps * 8);
