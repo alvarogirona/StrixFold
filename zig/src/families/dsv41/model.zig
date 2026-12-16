@@ -1645,7 +1645,7 @@ pub const Model = struct {
             return m.amax_buf.?.slice(u32)[0..R];
         }
         if (m.rd.head != .full) { // TF_DS_HEAD_ARGMAX: the round's head merged the halves' argmax into amax
-            try m.syncStream();
+            try m.stream.synchronize();
             return m.amax_buf.?.slice(u32)[0..R];
         }
         try m.ops.argmaxRows(m.stream, m.rd.logitsAddr(R), m.vocab, m.vocab, R, m.amax);
