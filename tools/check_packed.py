@@ -17,7 +17,8 @@ def traces():
     logs = subprocess.run(["podman", "logs", "strixfold-head"], check=True, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
     logits = [json.loads(line) for line in logs.splitlines() if line.startswith('{"prompt_logits":')]
-    return logits, logs.count("lanes: packed prefill ")
+    pairs = [line for line in logs.splitlines() if "lanes: packed prefill " in line]
+    return logits, len(pairs), sum(line.endswith(" rows after decode") for line in pairs)
 
 
 def request(i, prompt, gate=None, tokens=32):
@@ -34,7 +35,7 @@ def run(i, prompt, gate=None, tokens=32):
 
 
 def check(prompts, warm, *, wide=False, control=False):
-    before, initial = traces()
+    before, initial, _ = traces()
     tokens = 12 if wide else 32
     serial = [run(i, p, tokens=tokens) for i, p in enumerate(prompts)]
     gate = threading.Barrier(len(prompts), timeout=30)
@@ -43,7 +44,7 @@ def check(prompts, warm, *, wide=False, control=False):
         jobs = [pool.submit(run, i, p, gate, tokens) for i, p in enumerate(prompts)]
         burst = [j.result() for j in jobs]
     elapsed = time.monotonic() - start
-    after, count = traces()
+    after, count, _ = traces()
     rows = after[len(before):]
     n = len(prompts)
     if len(rows) != 2 * n or (count > initial) == control:
@@ -85,13 +86,13 @@ def check_wide(control):
     check(histories, True, wide=True, control=control)
 
 
-def measure(prompts, expected, tokens, control):
-    before, initial = traces()
+def measure(prompts, expected, tokens, control, require_yield):
+    before, initial, previous = traces()
     gate = threading.Barrier(len(prompts), timeout=30)
     with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
         jobs = [pool.submit(request, i, p, gate, tokens) for i, p in enumerate(prompts)]
         runs = [job.result() for job in jobs]
-    after, count = traces()
+    after, count, resumed = traces()
     rows = after[len(before):]
     actual = [(r["prompt_tokens"] - (r["cached_tokens"] or 0), r["cached_tokens"] or 0)
               for r in runs]
@@ -102,6 +103,9 @@ def measure(prompts, expected, tokens, control):
         raise RuntimeError("missing prompt logit signatures")
     if (count > initial) == control:
         raise RuntimeError(("unexpected packed pair count", count - initial))
+    yields = resumed - previous
+    if require_yield and not 0 < yields <= count - initial:
+        raise RuntimeError(("no completed packed continuation after decode", yields))
     start = min(r["sent"] for r in runs)
     last_first = max(r["first"] for r in runs)
     wall = max(r["last"] for r in runs) - start
@@ -111,7 +115,7 @@ def measure(prompts, expected, tokens, control):
     gaps = [b[0] - a[0] for r in runs for a, b in zip(r["pieces"], r["pieces"][1:])]
     # Hash lengths with the logits: responses can arrive in a different order.
     digest = hashlib.sha256(json.dumps(signatures).encode()).hexdigest()
-    return dict(n=len(runs), tokens=tokens, pairs=count - initial, rows=[list(x) for x in actual],
+    return dict(n=len(runs), tokens=tokens, pairs=count - initial, yields=yields, rows=[list(x) for x in actual],
                 logits=digest, hashes=[r["token_sha"] for r in runs],
                 wall_s=wall, wall_tps=len(runs) * tokens / wall,
                 mean_ttft_s=statistics.mean(r["ttft_s"] for r in runs),
@@ -140,7 +144,7 @@ def benchmark(args):
                 prompts = [prefix + " " + words(1500 + i, size + base - length)
                            for i, (size, _) in enumerate(expected)]
                 for rep in range(args.reps):
-                    result = measure(prompts, expected, args.tokens, args.control)
+                    result = measure(prompts, expected, args.tokens, args.control, args.require_yield)
                     result.update(case=case, rep=rep)
                     if args.reference:
                         ref = reference[case, n, rep]
@@ -148,7 +152,7 @@ def benchmark(args):
                             if result[k] != ref[k]:
                                 raise RuntimeError((case, n, rep, k, "differs from control"))
                     print(json.dumps(result), file=out, flush=True)
-                    print(case, n, rep, "pairs", result["pairs"],
+                    print(case, n, rep, "pairs", result["pairs"], "yields", result["yields"],
                           "mean %.2fs last %.2fs wall %.2f t/s together %.2fs" %
                           (result["mean_ttft_s"], result["last_ttft_s"], result["wall_tps"],
                            result["overlap_s"]), flush=True)
@@ -158,12 +162,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wide-only", action="store_true")
     parser.add_argument("--control", action="store_true", help="require no packed calls for wide prompts")
+    parser.add_argument("--require-yield", action="store_true", help="require resumed pairs in every burst")
     parser.add_argument("--out", type=Path, help="benchmark simultaneous wide bursts instead of serial checks")
     parser.add_argument("--reference", type=Path, help="compare benchmark digests and cache offsets")
     parser.add_argument("--levels", type=int, nargs="+", choices=(7, 10), default=[7, 10])
     parser.add_argument("--reps", type=int, default=2)
     parser.add_argument("--tokens", type=int, default=320)
     args = parser.parse_args()
+    if args.require_yield and (args.control or not args.out):
+        parser.error("--require-yield requires --out and cannot be combined with --control")
     if args.out:
         if args.wide_only or args.reps < 1 or args.tokens < 2:
             parser.error("benchmark requires at least two tokens and one repetition without --wide-only")
