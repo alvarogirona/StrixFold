@@ -809,13 +809,18 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does
+            // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does.
+            // Increase the number of shared rounds under load, bounded so the prompt keeps progressing.
             const job = h.filling orelse {
                 rounds = 0;
                 continue;
             };
             if (stepped) rounds += 1;
-            if (stepped and rounds < h.info_.fill_rounds) continue;
+            const target: u32 = if (h.info_.fill_rounds_auto)
+                @max(h.info_.fill_rounds, @min(8, h.info_.fill_rounds_stream * @as(u32, @intCast(h.core.activeCount()))))
+            else
+                h.info_.fill_rounds;
+            if (stepped and rounds < target) continue;
             rounds = 0;
             h.fillMore(job);
         }
