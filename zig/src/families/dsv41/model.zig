@@ -64,8 +64,8 @@ pub fn tailEnd(replay: usize) usize {
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
 /// 8 since verify carries the round's head mode (TF_DS_HEAD_ARGMAX); 9 since it also carries the sampled round's
-/// candidate count; 10 adds a pair of independent final prompt chunks.
-pub const frame_protocol = 10;
+/// candidate count; 10 adds independent final prompt pairs; 11 names the pair phase.
+pub const frame_protocol = 11;
 
 /// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
@@ -238,6 +238,7 @@ pub const Model = struct {
     context_batch: bool = false,
     pack_wide: bool = false,
     pack_overlap: bool = false,
+    pack_yield: bool = false,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
@@ -379,6 +380,8 @@ pub const Model = struct {
         m.pack_wide = if (std.c.getenv("TF_DS_PACK_WIDE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         m.pack_overlap = if (std.c.getenv("TF_DS_PACK_OVERLAP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.pack_overlap and !m.pack_wide) return error.BadSetting;
+        m.pack_yield = if (std.c.getenv("TF_DS_PACK_YIELD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.pack_yield and !m.pack_overlap) return error.BadSetting;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         // The fine grid and the experimental tail/split reshapers both
         // claim the same final block. Only combine it with Engram overlap.
@@ -784,7 +787,8 @@ pub const Model = struct {
         const tail_version = if (m.adaptive & 8 != 0) " tail=2" else "";
         const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}{s}", .{ m.adaptive, tail_version });
         const batch = if (m.context_batch) try std.fmt.bufPrint(ob[order.len + extra.len ..], " context_batch=1", .{}) else "";
-        const wide = if (m.pack_wide) try std.fmt.bufPrint(ob[order.len + extra.len + batch.len ..], " wide_pack={d}", .{if (m.pack_overlap) @as(u8, 2) else 1}) else "";
+        const wide_mode: u8 = if (m.pack_yield) 3 else if (m.pack_overlap) 2 else 1;
+        const wide = if (m.pack_wide) try std.fmt.bufPrint(ob[order.len + extra.len + batch.len ..], " wide_pack={d}", .{wide_mode}) else "";
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -1173,16 +1177,21 @@ pub const Model = struct {
         return cuts;
     }
 
+    pub const PairPhase = enum(u8) { whole, prefix, suffix };
+
     /// Two independent prompt chunks. Only the routed expert pass shares rows;
     /// all recurrent state, compressor offsets, attention and draft rings stay local.
-    pub fn fillPair(m: *Model, inputs: [2]PackedInput) !void {
+    pub fn fillPair(m: *Model, inputs: [2]PackedInput, phase: PairPhase) !void {
         if (inputs[0].slot == inputs[1].slot) return error.BadSlot;
         for (inputs) |p| if (!m.packable(p.from, p.seq.len) or p.base > m.pool_cap or
             p.seq.len > m.pool_cap - p.base) return error.BadPackedRows;
         m.joinAhead();
         const cuts = pairSplits(.{ inputs[0].seq.len - inputs[0].from, inputs[1].seq.len - inputs[1].from }) orelse return error.BadPackedRows;
-        if (cuts[0] != 0) try m.pairPhase(inputs, cuts, true);
-        try m.pairPhase(inputs, cuts, false);
+        if (phase != .whole and (!m.pack_yield or cuts[0] == 0)) return error.BadPackedRows;
+        // The prefix drains the final gather at replayCut. Only the slot's
+        // KV and rings survive; the suffix rebuilds all temporary views.
+        if (phase != .suffix and cuts[0] != 0) try m.pairPhase(inputs, cuts, true);
+        if (phase != .prefix) try m.pairPhase(inputs, cuts, false);
     }
 
     // Both split schedulers alternate A and B. Posting B completes A;

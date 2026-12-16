@@ -479,14 +479,15 @@ test "paired admission delivers two independent replies or retries the pair in F
     const Pair = struct {
         var accept: bool = false;
         var calls: usize = 0;
-        fn run(ctx: *anyopaque, streams: [2]*lanes.Stream) anyerror!bool {
+        fn run(ctx: *anyopaque, streams: [2]*lanes.Stream, mode: lanes.backend.PairMode) anyerror!lanes.backend.PairResult {
+            try std.testing.expectEqual(lanes.backend.PairMode.whole, mode);
             calls += 1;
             const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ctx));
             try std.testing.expectEqual(short.len, streams[0].prompt_len);
             try std.testing.expectEqual(later.len, streams[1].prompt_len);
-            if (!accept) return false;
+            if (!accept) return .retry;
             for (streams) |s| try fake.backend().prefill(s);
-            return true;
+            return .done;
         }
     };
     for ([_]bool{ false, true }) |accept| {
@@ -521,6 +522,75 @@ test "paired admission delivers two independent replies or retries the pair in F
         }
         try std.testing.expectEqual(1, Pair.calls);
         try std.testing.expectEqual([2]usize{ short.len, later.len }, q.order);
+    }
+}
+
+test "a packed pause delivers a live round before the suffix and releases reservations on cancellation or failure" {
+    const gpa = std.testing.allocator;
+    const Pair = struct {
+        const Case = enum { normal, cancel_one, cancel_both, fail_step, fail_suffix };
+        var case: Case = undefined;
+        var resumed: bool = false;
+        fn run(ctx: *anyopaque, streams: [2]*lanes.Stream, mode: lanes.backend.PairMode) anyerror!lanes.backend.PairResult {
+            const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ctx));
+            const q: *Seen = @ptrCast(@alignCast(fake.prefill_hook_ctx.?));
+            if (mode == .whole) return .retry; // the first request must start alone
+            if (mode == .allow_pause) {
+                for (streams) |s| try fake.backend().prefill(s);
+                q.began = q.count(1);
+                if (case == .cancel_one or case == .cancel_both) q.e.cancel(3);
+                if (case == .cancel_both) q.e.cancel(4);
+                if (case == .fail_step) fake.fail_round.store(true, .release);
+                return .paused;
+            }
+            try std.testing.expect(q.count(1) > q.began);
+            try std.testing.expect(q.count(3) == 0 and q.count(4) == 0);
+            for (streams) |s| try std.testing.expect(fake.lanes.contains(s));
+            resumed = true;
+            if (case == .fail_suffix) return error.SuffixFailed;
+            return .done;
+        }
+    };
+    for (std.enums.values(Pair.Case)) |case| {
+        Pair.case = case;
+        Pair.resumed = false;
+        // DeepSeek verifies the active stream immediately, even when alone.
+        var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = false, .hidden_rows = true }, 8, 7);
+        defer cfg.deinit(gpa);
+        var target: lanes.fake.Fake = .{ .gpa = gpa };
+        defer target.deinit();
+        var q: Seen = .{ .target = &target };
+        defer for (&q.tokens) |*t| t.deinit(gpa);
+        target.prefill_hook_ctx = &q;
+        var clock: lanes.fake.FixedClock = .{};
+        var backend = target.backend();
+        var table = backend.vtable.*;
+        table.prefill_pair = Pair.run;
+        backend.vtable = &table;
+        var core = lanes.Engine.init(gpa, &cfg, backend, clock.clock());
+        defer core.deinit();
+        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3 });
+        host.pack_prompts = true;
+        q.e = host.engine();
+        const sink: api.Sink = .{ .ctx = &q, .event = Seen.event };
+        try q.e.submit(1, &.{ .prompt = &decoder, .max_tokens = 20 }, sink);
+        try q.e.submit(3, &q.short_request, sink);
+        try q.e.submit(4, &q.later_request, sink);
+        try host.start();
+        defer host.stop();
+        const failed = case == .fail_step or case == .fail_suffix;
+        try std.testing.expectEqual(@as(?Reason, if (case == .fail_step) .failed else .length), q.waitDone(1));
+        for ([_]usize{ 3, 4 }) |id| {
+            const cancelled = case == .cancel_both or (case == .cancel_one and id == 3);
+            const expected: Reason = if (failed) .failed else if (cancelled) .cancelled else .length;
+            try std.testing.expectEqual(@as(?Reason, expected), q.waitDone(id));
+            if (expected == .length) {
+                const prompt: []const u32 = if (id == 3) &short else &later;
+                try std.testing.expectEqualSlices(u32, &fakeReply(prompt, 4), q.tokens[id].items);
+            } else try std.testing.expectEqual(0, q.count(id));
+        }
+        try std.testing.expectEqual(case != .fail_step and case != .cancel_both, Pair.resumed);
+        try std.testing.expectEqual(0, target.lanes.count());
     }
 }
 

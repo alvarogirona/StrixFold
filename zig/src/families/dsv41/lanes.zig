@@ -597,6 +597,7 @@ const Lane = struct {
     base: usize,
     end: usize,
     first: u64 = 0, // the prompt's draw (a handle)
+    pair_from: ?usize = null, // prefix complete; placement and sequence stay reserved
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
@@ -944,40 +945,55 @@ pub const Lanes = struct {
         };
     }
 
-    fn prefillPairFn(ptr: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
-        return of(ptr).prefillPair(pair) catch |err| {
+    fn prefillPairFn(ptr: *anyopaque, pair: [2]*lanes.Stream, mode: be.PairMode) anyerror!be.PairResult {
+        return of(ptr).prefillPair(pair, mode) catch |err| {
             ended(err);
             return err;
         };
     }
 
-    fn prefillPair(self: *Lanes, pair: [2]*lanes.Stream) !bool {
+    fn prefillPair(self: *Lanes, pair: [2]*lanes.Stream, mode: be.PairMode) !be.PairResult {
         const m = self.m;
-        if (self.fill != null or self.held != null or self.prof != null) return false;
+        var inputs: [2]Model.PackedInput = undefined;
+        if (mode == .suffix) {
+            for (pair, &inputs) |s, *p| {
+                const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+                const from = l.pair_from orelse return error.BadPackedRows;
+                l.pair_from = null;
+                p.* = .{ .seq = self.seqs[l.slot].items, .slot = l.slot, .base = l.base, .from = from };
+            }
+            return self.runPair(pair, inputs, .suffix);
+        }
+        if (self.fill != null or self.held != null or self.prof != null) return .retry;
         for (pair) |s| {
             if (s.images.len != 0 or s.structure != null or s.isCancelled() or
                 !m.packable(s.reuse.at, s.prompt_len) or
-                s.prompt_len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return false;
+                s.prompt_len + s.max_new > usableContext(m.context_cap, m.eng.round_rows)) return .retry;
         }
-        if (Model.pairSplits(.{ pair[0].prompt_len - pair[0].reuse.at, pair[1].prompt_len - pair[1].reuse.at }) == null)
-            return false;
+        const cuts = Model.pairSplits(.{ pair[0].prompt_len - pair[0].reuse.at, pair[1].prompt_len - pair[1].reuse.at }) orelse return .retry;
         // The ordinary begin frames reserve disjoint extents, restore each slot
         // and give the follower both sequences. No marks exist within either pass.
-        var inputs: [2]Model.PackedInput = undefined;
         for (pair, &inputs) |s, *p| {
             if (s.reuse.saved) |saved| {
-                if (self.refusal(@ptrCast(@alignCast(saved)), s.prompt_len) != null) return false;
+                if (self.refusal(@ptrCast(@alignCast(saved)), s.prompt_len) != null) return .retry;
             }
             self.fillStart(s) catch |err| switch (err) {
-                error.ContextFull, error.NoFreeSlot => return false,
+                error.ContextFull, error.NoFreeSlot => return .retry,
                 else => return err,
             };
             const f = self.fill.?;
             self.closeFill();
-            if (f.start != s.reuse.at or s.isCancelled()) return false;
+            if (f.start != s.reuse.at or s.isCancelled()) return .retry;
             p.* = .{ .seq = self.seqs[f.slot].items, .slot = f.slot, .base = f.base, .from = f.start };
         }
+        const pause = mode == .allow_pause and m.pack_yield and cuts[0] != 0;
+        return self.runPair(pair, inputs, if (pause) .prefix else .whole);
+    }
+
+    fn runPair(self: *Lanes, pair: [2]*lanes.Stream, inputs: [2]Model.PackedInput, phase: Model.PairPhase) !be.PairResult {
+        const m = self.m;
         if (try self.begin(.fill_pair)) {
+            try self.wire.int(self.gpa, u8, @intFromEnum(phase));
             for (inputs) |p| {
                 try self.wire.int(self.gpa, u32, @intCast(p.slot));
                 try self.wire.int(self.gpa, u64, p.base);
@@ -985,11 +1001,15 @@ pub const Lanes = struct {
             }
             try self.flush();
         }
-        try m.fillPair(inputs);
+        try m.fillPair(inputs, phase);
+        if (phase == .prefix) {
+            for (pair, inputs) |s, p| self.streams.getPtr(s).?.pair_from = p.from;
+            return .paused;
+        }
         for (pair, [_]u64{ m.ch.head_g, m.ch2.?.head_g }) |s, src|
             try self.drawPrompt(s, try m.readPromptHead(src));
-        std.log.info("lanes: packed prefill {d}+{d} rows", .{ inputs[0].seq.len - inputs[0].from, inputs[1].seq.len - inputs[1].from });
-        return true;
+        std.log.info("lanes: packed prefill {d}+{d} rows{s}", .{ inputs[0].seq.len - inputs[0].from, inputs[1].seq.len - inputs[1].from, if (phase == .suffix) " after decode" else "" });
+        return .done;
     }
 
     fn prefillSlice(self: *Lanes, s: *lanes.Stream, budget_ns: u64) !bool {
@@ -2617,6 +2637,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 try followView(m, &seqs, slot, b.base);
             },
             .fill_pair => {
+                const phase = std.enums.fromInt(Model.PairPhase, try r.int(u8)) orelse return error.BadFrame;
                 var inputs: [2]Model.PackedInput = undefined;
                 for (&inputs) |*p| {
                     const k = try r.int(u32);
@@ -2626,7 +2647,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     p.* = .{ .slot = k, .base = base, .from = from, .seq = seqs[k].items };
                 }
                 try r.end();
-                m.fillPair(inputs) catch |err| try refused(m, err);
+                m.fillPair(inputs, phase) catch |err| try refused(m, err);
             },
             .fill_chunk => {
                 const f = try ChunkFrame.read(&r);

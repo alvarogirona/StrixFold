@@ -247,9 +247,9 @@ const Host = struct {
                 }
             }.f else null,
             .prefill_pair = if (v.prefill_pair != null) struct {
-                fn f(p: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
+                fn f(p: *anyopaque, pair: [2]*lanes.Stream, mode: lanes.backend.PairMode) anyerror!lanes.backend.PairResult {
                     const x = bind(p);
-                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair, mode);
                 }
             }.f else null,
             .first = struct {
