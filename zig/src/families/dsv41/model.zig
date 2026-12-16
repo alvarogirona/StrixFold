@@ -128,6 +128,7 @@ pub const Options = struct {
     graphs: bool = false, // the rounds' stretches as CUDA graphs (round.Graphs)
     side: bool = false, // the mixes' side work on a stream of its own (round.Round.useSide)
     prefetch: bool = false, // the paced L2 prefetch (round.Round.usePrefetch)
+    attn_side: bool = false, // a compressed layer's kv source work beside q's linears (round.Round.useAttnSide)
     engram_aio: bool = false, // a round's Engram reads by Linux AIO on O_DIRECT (else the reader pool)
     phase_timer: bool = false, // usePhaseTimer may be called (lanes' --profile 2): a timed chunk runs its halves apart,
     // so the pair handshake compares it
@@ -536,6 +537,7 @@ pub const Model = struct {
         }
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+        if (o.attn_side) try m.rd.useAttnSide(&m.eng);
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
@@ -612,6 +614,7 @@ pub const Model = struct {
         }
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
+        m.rd.dropAttnSide();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
         if (m.epool) |p| p.deinit(m.gpa);
