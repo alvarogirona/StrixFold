@@ -50,6 +50,11 @@ const HipKit = if (gpu.backend == .hip) *gpu.Kit else void;
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
+pub const tail_rows = 512;
+
+pub fn tailEnd(replay: usize) usize {
+    return if (replay < 4 * chunk_rows) 0 else replay / tail_rows * tail_rows;
+}
 
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
@@ -208,7 +213,7 @@ pub const Model = struct {
     // half worth splitting for (0: off)
     ch2: ?prompt.Chunk = null,
     split_min: usize = 0,
-    adaptive: u3 = 0, // TF_DS_ADAPTIVE_PREFILL: 1 short splits, 2 replay tail, 4 whole-chunk Engram overlap
+    adaptive: u4 = 0, // TF_DS_ADAPTIVE_PREFILL: 1 short splits, 2 replay tail, 4 Engram overlap, 8 fine KV tail
     // TF_DS_ENGRAM_ROWS=0: fillSplit's Engram phase 0 moves the fp32 projections of the peer's columns, as before the
     // rows exchange (prompt.engramPeerLoad; the same bits either way)
     engram_rows: bool = true,
@@ -362,7 +367,7 @@ pub const Model = struct {
         m.ch2 = null;
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
-        m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u3, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u4, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.context_batch = if (std.c.getenv("TF_DS_CONTEXT_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -1060,6 +1065,18 @@ pub const Model = struct {
         return @min(chunk_rows, left);
     }
 
+    /// Keep every full disk block. Split just the last reusable text tail,
+    /// including when resuming from a previous turn's partial block.
+    pub fn passRows(m: *const Model, start: usize, len: usize) usize {
+        const n = m.nextRows(len - start);
+        if (m.adaptive & 8 == 0) return n;
+        const replay = len -| m.cfg.window;
+        const boundary = start + (chunk_rows - start % chunk_rows);
+        const tail = if (m.ch.spans.len == 0) tailEnd(replay) else 0;
+        const end = if (tail > start) @min(boundary, tail) else boundary;
+        return if (end <= replay) @min(n, end - start) else n;
+    }
+
     /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through every
     /// layer with the served bounded replay (replay = the prompt's length - the window: an encoder-only chunk stops at
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
@@ -1256,7 +1273,7 @@ pub const Model = struct {
             if (!eh.ahead_ready[j + 1])
                 ahead.* = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
         } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-            const nn = m.nextRows(m.fill_seq.len - start - n);
+            const nn = m.passRows(start + n, m.fill_seq.len);
             eh.ahead_start = start + n;
             eh.ahead_n = nn;
             eh.ahead_ready = .{ false, false };
@@ -1731,6 +1748,37 @@ test "a split keeps the first half encoder-only and both halves within their chu
     try std.testing.expectEqual(@as(?usize, 384), Model.splitAt(800, 2048, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, 72), Model.splitAt(200, 72, 1024, 1024));
     try std.testing.expectEqual(@as(?usize, null), Model.splitAt(2048, 900, 1024, 1024)); // the second half cannot fit
+}
+
+test "fine text tails resume on the disk grid without splitting replay" {
+    var m: Model = undefined;
+    m.eng.c = &m.cfg;
+    m.cfg.window = 128;
+    m.ch.spans = &.{};
+    const base = 4 * chunk_rows;
+    m.adaptive = 4;
+    try std.testing.expectEqual(@as(usize, 1750), m.passRows(base, base + 1750));
+    for ([_]u4{ 8, 12, 15 }) |flags| {
+        m.adaptive = flags;
+        for (0..4) |partial| {
+            const from = base + partial * tail_rows;
+            for (from + 128..from + 2 * chunk_rows + 129) |len| {
+                var start = from;
+                const tail = tailEnd(len - 128);
+                var saved = start == tail;
+                while (start < len) {
+                    const n = m.passRows(start, len);
+                    try std.testing.expect(n > 0 and n <= chunk_rows);
+                    const boundary = start + (chunk_rows - start % chunk_rows);
+                    if (boundary <= len - 128) try std.testing.expect(start + n <= boundary);
+                    start += n;
+                    if (start != len) try std.testing.expect(start <= len - 128 and start % tail_rows == 0);
+                    saved = saved or start == tail;
+                }
+                try std.testing.expect(saved and start == len);
+            }
+        }
+    }
 }
 
 test "adaptive prefill keeps every reusable boundary and avoids splitting replay" {

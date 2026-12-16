@@ -1219,7 +1219,8 @@ pub const Lanes = struct {
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
-            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            const tail = m.adaptive & 8 != 0 and f.spans.len == 0 and f.start == model.tailEnd(f.replay);
+            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (tail or f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
@@ -1259,7 +1260,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = self.m.nextRows(f.len - f.start);
+        const n = self.m.passRows(f.start, f.len);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -1586,7 +1587,7 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
+        if (!self.checkpointEnd(sn.at)) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -1724,11 +1725,15 @@ pub const Lanes = struct {
         };
     }
 
+    fn checkpointEnd(self: *const Lanes, at: usize) bool {
+        return at % model.chunk_rows == 0 or (self.m.adaptive & 8 != 0 and model.tailEnd(at) == at);
+    }
+
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        if (at == 0 or !self.checkpointEnd(at) or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
@@ -1865,6 +1870,8 @@ pub const Lanes = struct {
 
     /// Rank 0: a state just kept (snapSave) to disk: the blocks not there yet and its own bytes, rank 1 the same.
     fn diskSave(self: *Lanes, d: *disk_mod.Disk, sn: *const Snap, slot: usize, at: u32) !void {
+        // A tail's ring state must never be associated with the previous full block.
+        if (at % model.chunk_rows != 0) return;
         if (d.off or !d.passing or at < d.settings.min_tokens) return;
         const k: u32 = at / model.chunk_rows;
         if (k == 0 or k > d.chain.items.len) return;
