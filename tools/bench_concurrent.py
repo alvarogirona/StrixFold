@@ -95,6 +95,8 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
                         item["ready"].set()
     n = int(usage.get("completion_tokens", 0))
     out = {"prompt": item["name"], "seed": seed, "sent": sent, "first": None, "last": None, "tokens": n,
+           "prompt_tokens": usage.get("prompt_tokens"),
+           "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
            "pieces": pieces, "ttft_s": None, "decode_tps": None, "token_sha": runtime.get("token_sha")}
     if pieces:
         first, last = pieces[0][0], pieces[-1][0]
