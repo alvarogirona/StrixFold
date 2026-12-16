@@ -555,6 +555,10 @@ pub const Round = struct {
         rd.cside = null;
         rd.cfork = null;
         rd.cjoin = null;
+        // rd starts undefined. Both the lazy initializer and teardown inspect these.
+        rd.sside = null;
+        rd.sfork = null;
+        rd.sjoin = null;
         rd.timer = null;
         if (shared_overlap) try rd.useSharedSide(e);
         return rd;
