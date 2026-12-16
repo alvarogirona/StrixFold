@@ -225,6 +225,7 @@ pub const Model = struct {
     rings: []u64, // each layer's window rings, max_streams slots
     ring_view: []u64, // a filling stream's slot of them
     rd: round.Round,
+    context_batch: bool = false,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
@@ -362,6 +363,7 @@ pub const Model = struct {
         // every rank alike (the plan text carries it)
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u3, std.mem.span(v), 10) catch return error.BadSetting else 0;
+        m.context_batch = if (std.c.getenv("TF_DS_CONTEXT_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         m.split_zip = if (std.c.getenv("TF_DS_PREFILL_SPLIT_ZIP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.engram_rows = if (std.c.getenv("TF_DS_ENGRAM_ROWS")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -578,6 +580,7 @@ pub const Model = struct {
             try gpu.fill8Async(d, m.stream.handle, r.*, 0, m.streams * m.eng.ringBytes());
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.context_cap); // buckets to the context
+        m.rd.context_batch = m.context_batch;
         if (o.graphs) {
             m.graphs = round.Graphs.init(gpa);
             if (std.c.getenv("TF_DS_GRAPHS_EAGER")) |v| m.graphs.?.eager_every = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return error.BadSetting;
@@ -761,6 +764,7 @@ pub const Model = struct {
         var ob: [160]u8 = undefined;
         const order = try gatherOrder(&ob, m.split_min, m.split_zip, m.phase_timer);
         const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}", .{m.adaptive});
+        const batch = if (m.context_batch) try std.fmt.bufPrint(ob[order.len + extra.len ..], " context_batch=1", .{}) else "";
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -771,7 +775,7 @@ pub const Model = struct {
             .round_rows = o.round_rows,
             .replay_floor = prompt.replay_floor,
             .aux = m.aux_which.name(&nb),
-            .gather = ob[0 .. order.len + extra.len],
+            .gather = ob[0 .. order.len + extra.len + batch.len],
             .engram_rows = m.engram_rows,
             .deploy = launchId("TF_DS_DEPLOY"),
             .bundle = launchId("TF_DS_BUNDLE"),

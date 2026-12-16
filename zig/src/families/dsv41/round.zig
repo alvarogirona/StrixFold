@@ -53,6 +53,16 @@ pub fn bucketFor(n: usize, cap: usize) usize {
     return @min(b, @max(cap, bucket_min));
 }
 
+/// Keep all windows in one round, but pack their shared index search to the
+/// deepest live position. Limit new graph shapes to three per doubling;
+/// all widths cover whole score tiles and candidate blocks on both ratios.
+fn batchBucket(deepest: usize, cap: usize, windows: usize) usize {
+    const coarse = bucketFor(deepest, cap);
+    if (windows < 2 or deepest <= 32768) return coarse;
+    const step = @max(16384, (std.math.ceilPowerOfTwo(usize, deepest) catch unreachable) / 8);
+    return @min(coarse, std.mem.alignForward(usize, deepest, step));
+}
+
 /// The points a round exchanges or ends with, in the order the served build's recorder sees them (a checker's hook).
 /// (route_in: the gate's chunk sums the routing read, fp32 [R, kc, E] (kc = tri_norm.gateParts; 0: logits [R, E]);
 /// route_pick / route_wts: its picks (int32) and weights (fp32), [R, slots] with the shared expert last)
@@ -231,6 +241,7 @@ pub var shared_overlap = false;
 pub const Round = struct {
     r: usize = 0,
     bucket: usize = 0,
+    context_batch: bool = false,
     glue: u64, // int64 [glue_n, max_rows]
     // RoundDecoder.inputs: one int64 buffer of five rows (ids, positions, slots, the extent's base and end). The
     // served [5, R] puts the positions R * 8 bytes in, 16-byte aligned at even R only. Here each row is R rounded up
@@ -393,6 +404,7 @@ pub const Round = struct {
         rd.cur_ratio = 0;
         rd.clk = 0;
         rd.bucket = 0;
+        rd.context_batch = false;
         rd.has_cand = false;
         rd.kk = 0;
         rd.glue = try a.take(glue_n * max_rows * 8); // glue rows at max_rows apart
@@ -1261,7 +1273,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     defer tri.decode_rows = bound;
     var deepest: usize = 0;
     for (rows.pos) |p| deepest = @max(deepest, @as(usize, @intCast(p)) + 1);
-    rd.bucket = bucketFor(deepest, context_cap);
+    const streams = if (rows.windows) |windows| windows.len else 1;
+    rd.bucket = if (rd.context_batch) batchBucket(deepest, context_cap, streams) else bucketFor(deepest, context_cap);
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
@@ -1520,6 +1533,18 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
 fn stamp(eh: *const prompt.EngramHost) u64 {
     const io = eh.io orelse return 0;
     return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
+test "mixed windows tighten index width without splitting speculative rows" {
+    const cap = 526336;
+    try std.testing.expectEqual(@as(usize, 131072), batchBucket(65537, cap, 1));
+    try std.testing.expectEqual(@as(usize, 81920), batchBucket(65537, cap, 7));
+    try std.testing.expectEqual(@as(usize, 163840), batchBucket(131073, cap, 10));
+    for (1..cap + 1) |n| {
+        const width = batchBucket(n, cap, 10);
+        try std.testing.expect(width >= n and width <= bucketFor(n, cap));
+        try std.testing.expect(width % 1024 == 0);
+    }
 }
 
 test "context buckets as graph.py makes them" {
