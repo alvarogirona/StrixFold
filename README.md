@@ -1,4 +1,73 @@
-# StrixFold
+# StrixFold: DeepSeek V4.1 Flash 1214 on two Strix Halo hosts
+
+This is a downstream fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold)
+based on `89dd6b71`. The serving branch is **`serve-1214-variants`**. It targets the
+[Mia 1214 EXL3 2.9 bpw pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
+on two gfx1151 hosts connected by two USB4 networking links. Weights, edit tensors,
+site-specific launchers and compiled binaries are not included.
+
+**[Experiment report and reproduction commands](docs/EXPERIMENTS-1214.md)**
+| [Benchmark records](docs/benchmarks/1214/)
+| [Upstream build guide](tools/dsv41-hip/BUILD_AND_RUN.md)
+
+## What changed for 1214
+
+| Area | Applied changes | Selected commits |
+|---|---|---|
+| Model and HIP | Mia checkpoint layout, tiled K2=5 prompt experts, llama-swap timings | `b3a4d769`, `11482688` |
+| Prefill | Exchange dense Engram weight halves once, overlap full-width projections with communication, reuse exact BPE pieces within a segment | `bc111bc0`, `634afa97`, `de371fb0` |
+| Communication and decode | Bound striped TCP writes; exchange argmax or top-k candidates when supported; overlap attention and shared-expert work | `d8b4a98d`, `210e9917`, `4f22d494`, `3881e02c` |
+| Concurrent agents | Context-aware decode widths, 512-token RAM tails with corrected replay, a soft admission budget and short text pairs sharing routed MoE work | `e492780d`, `69e63d84`, `37eeca12`, `3ba97df8` |
+| API | SSE keepalives, incremental DSML tool arguments including after reasoning, standard and edited model IDs sharing one distributed model | `dd5f3bc8`, `4afa9481`, `441f0282` |
+| Long prompts | Resumable KV states every 32,768 tokens; rotate two unfinished text or image prefills while preserving each slot | `756506a7`, `b62d1fca` |
+
+Our serving configuration allows **10 simultaneous chats**, up to 1,003,502
+usable positions per chat including output, sharing a pool of 5,263,360 positions.
+This does not reserve ten 1M windows. Both ranks must use a matching build and kit.
+See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefill-and-retry).
+
+> **Before serving multiple users:** this branch predates the
+> [upstream replay-floor change](https://github.com/Shoestring-dev/StrixFold/commit/ddfca19c98fb4ccb6e5048528613f5dd6c9b0b5c).
+> Set `REPLAY_FLOOR=1` in the HIP launcher config or `TF_DS_REPLAY_FLOOR=1`
+> on both ranks when launching directly. With it off, a short final chunk
+> can read attention keys from a previous request ([#85](https://github.com/Shoestring-dev/StrixFold/issues/85)).
+
+## Results from this fork
+
+| Workload | Comparison | Result |
+|---|---|---|
+| 409,600-token cold prompt | Original vs. dense Engram exchange + buffered prefill | 1,241 to 1,367 fresh tokens/s |
+| 10 cached agents, 68K to 132K histories | Original vs. context batching + corrected fine tails | 11,175 to 5,031 fresh tokens; slowest first token 11.98 to 8.40 s |
+| 10 cached agents, shorter histories | Control vs. short packing + fair admission | Longest stream gap 8.17 to 1.54 s; slowest first token 8.75 to 9.60 s |
+| 10 SparkDash prose streams | Same admission comparison | 82.8 to 83.8 aggregate decode tokens/s |
+
+These are **different experiments**, not cumulative speedups. The 32K
+checkpoints and long-prompt rotation passed host tests; their GPU performance
+and output parity have not yet been measured. Wider packing, adaptive draft
+offers and hybrid USB4STREAM transport remain experimental.
+
+## Branch guide
+
+| Branch | Purpose |
+|---|---|
+| `serve-1214-variants` | Serving code, two model routes, long-prompt recovery and this report |
+| `serve-1214-streaming` | Single-model streaming baseline |
+| `serve-1214-hybrid` | Isolated USB4STREAM/TCP transport trial |
+| `local-1214` | Experimental integration, including wider packing, overlap and yielding |
+| `hip-k2-5` | Standalone expert-kernel patch for review |
+| `main` | Upstream line, not the serving build |
+
+Selected decode changes come from [StrixFold PR #96](https://github.com/Shoestring-dev/StrixFold/pull/96).
+The rank-k edit support builds on [dryob's work](https://github.com/dryob/StrixFold/commit/4dfe8ff50f756012ab2531ddee4ad56c270ec443).
+See the [experiment report](docs/EXPERIMENTS-1214.md) for what we kept, rejected and why.
+
+---
+
+## Upstream StrixFold overview
+
+The following overview, plots, performance comparisons and installation notes
+are from Shoestring-dev's **1017** baseline. They are not measurements of the
+1214 fork. The badges link to the upstream community.
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
@@ -17,7 +86,7 @@ machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX
 
 ![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
 
-## Results
+## Upstream results (1017)
 
 | | One chat | Prompt reading | Eight chats at once |
 |---|---:|---:|---:|
@@ -44,7 +113,7 @@ New boxes? [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step 
 or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Framework Desktops, Minisforum MS-S1 Maxes,
 GMKtec EVO-X2s and Beelink GTR9 Pros: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
 
-## Tested on
+## Upstream test hardware
 
 | | |
 |---|---|
@@ -59,7 +128,7 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
 [tools/dsv41-hip/ADAPTER.md](tools/dsv41-hip/ADAPTER.md) 8.1). Images can also go through a small local vision model:
 [docs/LOOK-AT-IMAGE.md](docs/LOOK-AT-IMAGE.md).
 
-## What this fork adds
+## What StrixFold adds to TensorFold
 
 - An AMD HIP backend for the DeepSeek-V4.1 family. The branch this fork started from had no HIP code; TensorFold's main
   line has its own HIP backend, and the DeepSeek and two-box USB4 changes are being moved onto it as small pull requests
