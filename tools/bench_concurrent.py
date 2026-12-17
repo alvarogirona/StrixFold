@@ -83,6 +83,8 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
             chunk = json.loads(line[5:])
             if "error" in chunk:
                 raise RuntimeError(chunk["error"])
+            if item.get("require_model") and chunk.get("model") != model:
+                raise RuntimeError(f"requested {model}, received {chunk.get('model')}")
             usage = chunk.get("usage") or usage
             runtime = chunk.get("tensorfold") or runtime
             for choice in chunk.get("choices", []):
