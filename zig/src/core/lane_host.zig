@@ -96,20 +96,22 @@ pub const LaneHost = struct {
 
         /// Whether the cache may serve this request: text, or images with their key made (makeKey).
         fn cacheable(job: *const Job) bool {
-            return job.request.images.len == 0 or job.key != null;
+            return (!job.request.edited and job.request.images.len == 0) or job.key != null;
         }
 
         /// At submit (the request's thread): a prompt with images, when the backend keeps them, gets its key.
         fn makeKey(job: *Job) void {
             const h = job.host;
             const r = job.request;
-            if (r.images.len == 0 or !h.cache_images or h.cache == null) return;
+            if (r.images.len == 0 and !r.edited) return;
+            if (r.images.len > 0 and !h.cache_images) return;
             const spans = pc.image_key.spansOf(h.gpa, r.images) catch return;
             job.key = pc.keyIds(h.gpa, r.prompt, spans) catch {
                 h.gpa.free(spans);
                 return;
             };
             job.spans = spans;
+            if (r.edited) pc.image_key.tagEdit(job.key.?);
         }
 
         fn freeKey(job: *Job) void {
@@ -123,7 +125,7 @@ pub const LaneHost = struct {
         fn kept(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
             const job: *Job = @ptrCast(@alignCast(ptr));
             job.reported(); // before a keep can evict the entry the pass restored
-            if (job.request.images.len > 0 and job.key == null) return; // keyed by tokens: an image's are its placeholder's
+            if (!job.cacheable()) return;
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);
             defer job.host.cache_lock.unlock(job.host.io);
@@ -432,7 +434,8 @@ pub const LaneHost = struct {
             return false;
         };
         if (h.finish_until) |t| {
-            if (std.Io.Clock.awake.now(h.io).toNanoseconds() < t and h.nearEnd() and !h.warmReady(h.queued.items[next].request)) {
+            const job = h.queued.items[next];
+            if (std.Io.Clock.awake.now(h.io).toNanoseconds() < t and h.nearEnd() and !h.warmKey(job.request, job.key)) {
                 h.unlock();
                 return false;
             }
@@ -468,10 +471,14 @@ pub const LaneHost = struct {
     // Let a cached follow-up join after a normal slice of decoding, not
     // after the full finish grace. Do not reorder or skip the queue head.
     pub fn warmReady(h: *LaneHost, r: *const Request) bool {
+        return h.warmKey(r, null);
+    }
+
+    fn warmKey(h: *LaneHost, r: *const Request, key: ?[]const u32) bool {
         const limit = h.info_.fill_cut_in;
         if (!h.context_batch or h.finish_rounds < h.info_.fill_rounds or limit == 0 or
             r.images.len != 0 or h.cache == null) return false;
-        const left = h.cutInSize(r);
+        const left = h.cutInSize(r, key);
         return left < r.prompt.len and left <= limit;
     }
 
@@ -492,7 +499,7 @@ pub const LaneHost = struct {
             h.lock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
-                if (job.request.images.len == 0 and h.cutInSize(job.request) <= most) break i;
+                if (job.request.images.len == 0 and h.cutInSize(job.request, job.key) <= most) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
             const job = h.queued.items[at];
@@ -522,10 +529,11 @@ pub const LaneHost = struct {
     }
 
     /// A text cut-in's read: the prompt past the longest state it would resume (peeked: no family call).
-    fn cutInSize(h: *LaneHost, r: *const Request) usize {
+    fn cutInSize(h: *LaneHost, r: *const Request, key: ?[]const u32) usize {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
+        if (key) |ids| return r.prompt.len - store.peekSealed(ids, &.{}, r.chunks);
         return readSize(store, r);
     }
 
@@ -535,12 +543,14 @@ pub const LaneHost = struct {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        const e = store.findSealed(r.prompt, &.{}, r.chunks) orelse return r.prompt.len;
+        if (!job.cacheable()) return r.prompt.len;
+        const e = store.findSealed(job.ids(), job.spans, r.chunks) orelse return r.prompt.len;
         return r.prompt.len - e.at;
     }
 
     /// The prompt past the longest state `store` keeps that the request would resume.
     pub fn readSize(store: *const pc.Store, r: *const Request) usize {
+        if (r.edited) return r.prompt.len; // no variant key available to this hint
         return r.prompt.len - store.peekSealed(r.prompt, &.{}, r.chunks);
     }
 
@@ -551,7 +561,7 @@ pub const LaneHost = struct {
             if (borrow) {
                 h.cache_lock.lockUncancelable(h.io);
                 defer h.cache_lock.unlock(h.io);
-                job.entry = store.peekEntry(r.prompt, &.{}, r.chunks);
+                job.entry = store.peekEntry(job.ids(), job.spans, r.chunks);
             } else if (h.lookup(store, job)) |l| {
                 job.entry = l.entry;
                 job.marks = l.marks;
@@ -568,6 +578,7 @@ pub const LaneHost = struct {
         errdefer job.proposer.deinit();
         job.stream = try lanes.Stream.init(h.gpa, .{
             .id = "request",
+            .edited = r.edited,
             .prompt = r.prompt,
             .max_new = r.max_tokens,
             .eos = r.eos,
