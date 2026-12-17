@@ -378,16 +378,28 @@ const ds_body = "{\"model\":\"test-model\",\"max_tokens\":512,\"stream\":true,\"
     "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}";
 
 fn dsWire(path: []const u8, body: []const u8, tail: []const u8) ![]u8 {
+    return dsWireMode(path, body, tail, false);
+}
+
+fn dsWireMode(path: []const u8, body: []const u8, tail: []const u8, thinking: bool) ![]u8 {
     var text: TestText = .{};
-    var backend: ScriptEngine = .{ .head = ds_head, .steps = 6, .step_ms = 0, .tail = tail };
-    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), quiet, null);
+    const head = if (thinking) "Plan.</think>" ++ ds_head else ds_head;
+    var backend: ScriptEngine = .{ .head = head, .steps = 6, .step_ms = 0, .tail = tail };
+    var config = quiet;
+    config.enable_thinking = thinking;
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), config, null);
     defer srv.deinit();
     srv.dialect = .deepseek_v41;
     return wire(srv, &backend, path, body);
 }
 
 test "DeepSeek chat streams argument fragments, a single role and call id, then one finish" {
-    const body = try dsWire("/v1/chat/completions", ds_body, ds_tail);
+    try expectDsFragments(false);
+    try expectDsFragments(true);
+}
+
+fn expectDsFragments(thinking: bool) !void {
+    const body = try dsWireMode("/v1/chat/completions", ds_body, ds_tail, thinking);
     defer std.testing.allocator.free(body);
     errdefer std.debug.print("{s}\n", .{body});
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -397,6 +409,7 @@ test "DeepSeek chat streams argument fragments, a single role and call id, then 
     var roles: usize = 0;
     var heads: usize = 0;
     var pieces: usize = 0;
+    var reasoning: usize = 0;
     var endings: usize = 0;
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |line| {
@@ -406,6 +419,10 @@ test "DeepSeek chat streams argument fragments, a single role and call id, then 
         const choice = event.get("choices").?.array[0];
         const delta = choice.get("delta").?;
         if (delta.has("role")) roles += 1;
+        if (delta.strField("reasoning_content")) |r| {
+            try std.testing.expectEqualStrings("Plan.", r);
+            reasoning += 1;
+        }
         if (choice.strField("finish_reason")) |reason| {
             try std.testing.expectEqualStrings("tool_calls", reason);
             try std.testing.expect(event.has("usage"));
@@ -424,6 +441,7 @@ test "DeepSeek chat streams argument fragments, a single role and call id, then 
         if (std.mem.eql(u8, piece, "a")) pieces += 1;
         try args.appendSlice(a, piece);
     }
+    try std.testing.expectEqual(@as(usize, @intFromBool(thinking)), reasoning);
     try std.testing.expect(roles == 1 and heads == 1 and pieces == 6 and endings == 1);
     try std.testing.expectEqualStrings("{\"x\": \"aaaaaa\"}", args.items);
     try std.testing.expect(std.mem.endsWith(u8, body, "data: [DONE]\n\n"));

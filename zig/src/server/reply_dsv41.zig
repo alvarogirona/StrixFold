@@ -162,7 +162,8 @@ pub fn shown(text: []const u8, thinking: bool) Shown {
         at = r.next;
     }
     const rest = text[at..];
-    const c = readUntil(rest, 0, &.{calls_start});
+    // Stream.feed indexes the entire decoded reply, including any closed reasoning block.
+    const c = readUntil(text, at, &.{calls_start});
     if (c.stop != null) return .{ .reasoning = reasoning, .content = c.content, .calls_at = c.next };
     return .{ .reasoning = reasoning, .content = rest[0 .. rest.len - reply_text.partialTag(rest, calls_start)] };
 }
@@ -364,6 +365,7 @@ test "a streamed reply shows a prefix of the final reading at every cut" {
         const s = shown(full[0..cut], true);
         try std.testing.expect(std.mem.startsWith(u8, end.reasoning, s.reasoning));
         try std.testing.expect(std.mem.startsWith(u8, end.content, s.content));
+        if (s.calls_at) |pos| try std.testing.expectEqualStrings(calls_start, full[pos - calls_start.len .. pos]);
     }
     // the separator is held back while it could begin the calls block, and shown when it does not
     try std.testing.expectEqualStrings("answer", shown("answer\n\n<", false).content);
