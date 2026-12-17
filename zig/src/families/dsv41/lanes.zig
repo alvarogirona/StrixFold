@@ -296,6 +296,32 @@ fn markEnds(marks: []const u32, at: usize) bool {
     return false;
 }
 
+// A streamed disk block alone cannot restore the window rings. Snapshot at
+// absolute chunk ends so a retry (including one from a fine tail) stays aligned.
+pub const checkpoint_rows = 32 * 1024;
+fn keepAt(at: usize, len: usize, replay: usize, last_end: usize, tail: bool, marks: []const u32) bool {
+    if (at == 0 or at >= len or at > replay) return false;
+    return at % checkpoint_rows == 0 or tail or at == last_end or markEnds(marks, at);
+}
+
+test "periodic snapshots use existing chunk ends, outside replay, alongside history and fine tails" {
+    const n = checkpoint_rows;
+    try std.testing.expectEqual(0, n % model.chunk_rows);
+    const len = 3 * n + 127;
+    const last = 3 * n - model.chunk_rows;
+    const marks = [_]u32{ 8193, n, 2 * n + 17 };
+    var got: std.ArrayList(usize) = .empty;
+    defer got.deinit(std.testing.allocator);
+    var at: usize = 0;
+    while (at < len) : (at += model.chunk_rows) {
+        if (keepAt(at, len, len - 128, last, false, &marks)) try got.append(std.testing.allocator, at);
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 8192, n, 2 * n, last }, got.items);
+    try std.testing.expect(keepAt(last + 512, len, len - 128, last, true, &marks));
+    try std.testing.expect(!keepAt(n, n, n, n, false, &.{}));
+    try std.testing.expect(keepAt(n, n + 128, n, n, false, &.{}));
+}
+
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
 pub const growth_rows = 16 * model.chunk_rows;
 
@@ -1270,7 +1296,10 @@ pub const Lanes = struct {
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             const tail = m.adaptive & 8 != 0 and f.spans.len == 0 and f.start == model.tailEnd(f.replay);
-            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (tail or f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            if (f.keyed) if (s.reuse.hook) |k| {
+                if (keepAt(f.start, len, f.replay, f.last_end, tail, s.reuse.marks))
+                    k.at(k.ptr, s, @intCast(f.start));
+            };
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
