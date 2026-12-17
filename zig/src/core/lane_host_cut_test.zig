@@ -28,11 +28,13 @@ const Seen = struct {
     order: [2]usize = .{ 0, 0 }, // the prompt lengths of the first two short passes to begin
     began: usize = 0,
     cancel_short_at: ?usize = null, // the short request is cancelled in this chunk of its own pass
+    cancel_parked: bool = false,
     then: Then = .nothing,
     acted: bool = false,
     long_chunks: usize = 0,
     short_chunks: usize = 0,
     long_at_short: ?usize = null, // the long pass's chunks read when the short's pass began
+    long_at_second: ?usize = null,
     long_at_short_done: ?usize = null, // and when the short request ended
     short_rounds: [2]u64 = .{ 0, 0 }, // the rounds run by the short pass's first and last chunk
     tokens: [5]std.ArrayList(u32) = @splat(.empty),
@@ -53,6 +55,7 @@ const Seen = struct {
                 q.short_rounds[0] = q.target.rounds;
             }
             q.short_rounds[1] = q.target.rounds;
+            if (chunk == 1) q.long_at_second = q.long_chunks;
             q.short_chunks += 1;
             cancel = q.cancel_short_at == chunk;
         }
@@ -66,6 +69,7 @@ const Seen = struct {
             q.e.submit(3, &q.short_request, .{ .ctx = q, .event = event }) catch unreachable;
         }
         if (cancel) q.e.cancel(3);
+        if (q.cancel_parked and s.prompt_len == short.len and chunk == 0) q.e.cancel(2);
     }
 
     /// The fake refuses a pass for room (the host's thread, inside that request's admission): request 4 arrives.
@@ -134,10 +138,19 @@ const Rig = struct {
     clock: lanes.fake.FixedClock,
     core: lanes.Engine,
     host: LaneHost,
+    table: lanes.backend.Backend.VTable = undefined,
     seen: Seen,
     stopped: bool = false,
 
     fn start(r: *Rig, cut_in: u32, n: usize) !void {
+        return r.startWithRotation(cut_in, n, false);
+    }
+
+    fn park(_: *anyopaque, _: *lanes.Stream) anyerror!bool {
+        return true; // the fake already keeps a cursor per lane
+    }
+
+    fn startWithRotation(r: *Rig, cut_in: u32, n: usize, rotate: bool) !void {
         const gpa = std.testing.allocator;
         r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
         r.target = .{ .gpa = gpa, .prefill_chunks = n, .slice_chunks = 1 };
@@ -147,6 +160,12 @@ const Rig = struct {
         r.target.prefill_hook = Seen.hook;
         r.target.prefill_hook_ctx = &r.seen;
         r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in });
+        if (rotate) {
+            r.table = r.core.backend.vtable.*;
+            r.table.park_prefill = park;
+            r.core.backend.vtable = &r.table;
+            r.host.rotate_prefill = true;
+        }
         r.stopped = false;
         try r.host.start();
         r.seen.e = r.host.engine();
@@ -185,6 +204,45 @@ const Rig = struct {
 };
 
 const chunks = 40;
+
+test "two sliced image prompts alternate without a decoder, even after a placement refusal" {
+    for ([_]usize{ 0, 1 }) |refuse| {
+        var r: Rig = undefined;
+        try r.startWithRotation(0, chunks, true);
+        defer r.deinit();
+        const rows = [_]api.Image{.{ .at = 1, .tokens = 1, .bytes = "ab", .rows = true }};
+        r.seen.refuse = refuse;
+        r.seen.short_request.images = &rows;
+        const req: Request = .{ .prompt = &long, .max_tokens = 6, .images = &rows };
+        try r.seen.e.submit(2, &req, .{ .ctx = &r.seen, .event = Seen.event });
+        try std.testing.expectEqual(@as(?Reason, .length), r.seen.waitDone(2));
+        try std.testing.expectEqual(@as(?Reason, .length), r.seen.waitDone(3));
+        r.stop();
+        try std.testing.expectEqual(@as(?usize, 2 + refuse), r.seen.long_at_short);
+        try std.testing.expectEqual(@as(?usize, 3 + refuse), r.seen.long_at_second);
+        try std.testing.expectEqual(chunks, r.seen.short_chunks);
+        try std.testing.expectEqual(chunks, r.seen.long_chunks);
+        try std.testing.expectEqualSlices(u32, &fakeReply(&long, 6), r.seen.tokens[2].items);
+        try std.testing.expectEqualSlices(u32, &fakeReply(&short, 4), r.seen.tokens[3].items);
+        try std.testing.expectEqual(0, r.target.lanes.count());
+    }
+}
+
+test "cancelling either sliced prompt leaves its peer and the decoding lane intact" {
+    for ([_]bool{ false, true }) |parked| {
+        var r: Rig = undefined;
+        try r.startWithRotation(0, chunks, true);
+        defer r.deinit();
+        r.seen.cancel_parked = parked;
+        if (!parked) r.seen.cancel_short_at = 0;
+        try r.begin(6);
+        try std.testing.expectEqual(@as(?Reason, .cancelled), r.seen.waitDone(if (parked) 2 else 3));
+        try std.testing.expectEqual(@as(?Reason, .length), r.seen.waitDone(if (parked) 3 else 2));
+        try std.testing.expectEqual(@as(?usize, 2), r.seen.long_at_short);
+        try r.end();
+        try std.testing.expect(r.host.parked == null);
+    }
+}
 
 test "a short request cuts in between a paused pass's slices and reads whole; the pass then reads on" {
     var r: Rig = undefined;

@@ -210,6 +210,9 @@ const Host = struct {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        const rotate = (try envNumber(getenv("TF_FILL_ROTATE"))) orelse 1;
+        if (rotate > 1) return error.BadFillRotation;
+        h.host.rotate_prefill = rotate == 1;
         if (getenv("TF_DS_CONTEXT_BATCH")) |v| h.host.context_batch = std.mem.eql(u8, v, "1");
         if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
         if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");
@@ -242,6 +245,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .park_prefill = if (v.park_prefill != null) struct {
+                fn f(p: *anyopaque, s: *lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.park_prefill.?(x.inner.ptr, s);
                 }
             }.f else null,
             .prefill_pair = if (v.prefill_pair != null) struct {

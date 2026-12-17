@@ -802,6 +802,19 @@ const Fill = struct {
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+    // Rank 0 keeps the already encoded bytes for a sliced image pass. Another
+    // long pass (unlike a text cut-in) may replace img_buf on both devices.
+    rows: []u8 = &.{},
+
+    fn deinit(f: Fill, gpa: std.mem.Allocator) void {
+        gpa.free(f.spans);
+        gpa.free(f.rows);
+    }
+
+    fn mayRotate(f: Fill) bool {
+        return f.paused and !f.cut and f.start > 0 and f.start % checkpoint_rows == 0 and
+            f.start < f.last_end;
+    }
 };
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
@@ -851,6 +864,7 @@ pub const Lanes = struct {
     disk: ?*disk_mod.Disk = null,
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
+    parked: [max_streams]?Fill = @splat(null), // parked prompts retain their live slot and extent
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
@@ -869,7 +883,8 @@ pub const Lanes = struct {
             self.gpa.destroy(sn);
         }
         self.snaps.deinit(self.gpa);
-        for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| self.gpa.free(x.spans);
+        for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| x.deinit(self.gpa);
+        for (self.parked) |f| if (f) |x| x.deinit(self.gpa);
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
         self.disk = null;
@@ -882,6 +897,7 @@ pub const Lanes = struct {
         return .{ .ptr = self, .vtable = &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .park_prefill = parkPrefillFn,
             .prefill_pair = prefillPairFn,
             .first = firstFn,
             .queue = queueFn,
@@ -970,6 +986,51 @@ pub const Lanes = struct {
         };
     }
 
+    // End the wire pass, not the stream. At a checkpoint the disk writer
+    // owns the completed blocks. No other prompt may reuse this live extent.
+    fn parkPrefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!bool {
+        const self = of(ptr);
+        const f = self.fill orelse return false;
+        if (f.s != s or self.held != null or !f.mayRotate()) return false;
+        if (f.spans.len != 0 and f.rows.len == 0) return false;
+        std.debug.assert(self.parked[f.slot] == null);
+        self.send(.fill_end) catch |err| {
+            ended(err);
+            return err;
+        };
+        self.m.joinAhead();
+        self.m.fill_seq = &.{};
+        if (self.disk) |d| d.endPass();
+        self.parked[f.slot] = f;
+        self.fill = null;
+        std.log.info("lanes: parked prefill slot {d} at {d} of {d}", .{ f.slot, f.start, f.len });
+        return true;
+    }
+
+    // fill_begin rebinds the slot, key chain, variant and sequence on rank 1.
+    // The slot's rings and compressed rows are still resident on both ranks.
+    fn resumeParked(self: *Lanes, slot: usize, comptime installRows: anytype) !void {
+        const f = self.parked[slot].?;
+        const s = f.s;
+        const seq = self.seqs[slot].items;
+        std.debug.assert(self.fill == null and self.held == null);
+        try self.beginPass(slot, f.base, seq, if (f.keyed) s.cache_spans else &.{}, s.edited);
+        errdefer self.send(.fill_end) catch |err| ended(err);
+        try self.m.fillBegin(slot, f.base);
+        if (f.spans.len != 0) {
+            try self.sendImages(f.spans, f.rows);
+            try installRows(self.m, f.spans, f.rows);
+        }
+        if (self.disk) |d| if (!d.off and f.keyed) {
+            d.beginPass(std.mem.sliceAsBytes(keyOf(s).?), s.cache_spans);
+            d.streaming = d.passing and s.reuse.hook != null and f.last_end >= d.settings.min_tokens;
+        };
+        self.m.fill_seq = seq;
+        self.fill = f;
+        self.fill.?.away = false;
+        self.parked[slot] = null;
+    }
+
     fn prefillPairFn(ptr: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
         return of(ptr).prefillPair(pair) catch |err| {
             ended(err);
@@ -1027,6 +1088,9 @@ pub const Lanes = struct {
             p.prefill += self.m.now() - t0;
         };
         if (self.fill) |f| if (f.s != s) try self.setAside(s);
+        if (self.fill == null) if (self.streams.getPtr(s)) |l| {
+            if (self.parked[l.slot] != null) try self.resumeParked(l.slot, Model.setImages);
+        };
         if (self.fill == null) self.fillStart(s) catch |err| {
             self.unhold();
             return err;
@@ -1240,7 +1304,10 @@ pub const Lanes = struct {
         if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
-        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
+        errdefer gpa.free(own);
+        const retain = self.fill_images and last_end > (start / checkpoint_rows + 1) * checkpoint_rows;
+        const saved_rows: []u8 = if (retain) try rows.toOwnedSlice(gpa) else &.{};
+        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own, .rows = saved_rows };
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
@@ -1300,7 +1367,9 @@ pub const Lanes = struct {
                 if (keepAt(f.start, len, f.replay, f.last_end, tail, s.reuse.marks))
                     k.at(k.ptr, s, @intCast(f.start));
             };
-            if (f.start < len and m.now() - t0 >= budget_ns) {
+            // Even a long slice budget must offer the host each turn boundary.
+            const turn = budget_ns != std.math.maxInt(u64) and f.start % checkpoint_rows == 0;
+            if (f.start < len and (turn or m.now() - t0 >= budget_ns)) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
                 try self.send(.fill_pause);
@@ -1359,7 +1428,7 @@ pub const Lanes = struct {
         self.m.joinAhead();
         self.m.fill_seq = &.{};
         if (self.passDisk()) |d| d.endPass();
-        if (self.fill) |f| self.gpa.free(f.spans);
+        if (self.fill) |f| f.deinit(self.gpa);
         self.fill = null;
         self.unhold();
     }
@@ -2088,6 +2157,10 @@ pub const Lanes = struct {
             f.gone = true;
         };
         const kv = self.streams.fetchRemove(s) orelse return;
+        if (self.parked[kv.value.slot]) |f| {
+            f.deinit(self.gpa);
+            self.parked[kv.value.slot] = null;
+        }
         self.used[kv.value.slot] = false;
         s.telemetry_len = kv.value.tel.write(if (self.m.graphs) |*g| g else null, &s.telemetry_buf);
         noteColl(self.m, self.step, 0, "reply end");
@@ -3764,7 +3837,8 @@ const ImageRig = struct {
 
     fn deinit(t: *ImageRig) void {
         const gpa = std.testing.allocator;
-        for ([_]?Fill{ t.ln.fill, t.ln.held }) |f| if (f) |x| gpa.free(x.spans);
+        for ([_]?Fill{ t.ln.fill, t.ln.held }) |f| if (f) |x| x.deinit(gpa);
+        for (t.ln.parked) |f| if (f) |x| x.deinit(gpa);
         t.ln.wire.deinit(gpa);
         for (&t.ln.seqs) |*q| q.deinit(gpa);
         t.r1.deinit();
@@ -3868,6 +3942,77 @@ const ImageRig = struct {
         return got;
     }
 };
+
+test "parking mid-picture rebinds both ranks to the same image rows, cache key and slot after another prompt" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    const n = checkpoint_rows;
+    const len = n + 2 * c;
+    const spans = [_]Span{.{ .at = n - 16, .len = 32, .row = 0 }};
+    const keys = [_]image_key.KeySpan{.{ .at = n - 16, .len = 32, .digest = image_key.imageDigest("crossing") }};
+    var t: ImageRig = undefined;
+    try t.init();
+    defer t.deinit();
+    t.buf = try gpa.realloc(t.buf, len * 4 + 1024);
+    t.r1.buf = t.buf;
+    const seq = &t.ln.seqs[1];
+    try seq.resize(gpa, len);
+    @memset(seq.items, 42);
+    @memset(seq.items[n - 16 .. n + 16], -1);
+    t.long.prompt_len = len;
+    t.long.edited = false;
+    t.long.cache_spans = &keys;
+    try t.ln.beginPass(1, 8 * c, seq.items, &keys, false);
+    try std.testing.expectEqual(Kind.fill_begin, try t.r1.take());
+    try t.m0.fillBegin(1, 8 * c);
+    t.m0.fill_seq = seq.items;
+    t.ln.fill = .{
+        .s = &t.long,
+        .slot = 1,
+        .base = 8 * c,
+        .len = len,
+        .replay = len - 128,
+        .last_end = len - c,
+        .start = n - c,
+        .keyed = true,
+        .spans = try gpa.dupe(Span, &spans),
+    };
+    const rows = try gpa.alloc(u8, 32 * 16);
+    t.ln.fill.?.rows = rows;
+    @memset(rows, 7);
+    try t.ln.sendImages(&spans, rows);
+    try t.m0.setSpans(&spans);
+    try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+    try t.pause();
+    try std.testing.expect(!try Lanes.parkPrefillFn(&t.ln, &t.long)); // not aligned
+    for (try t.chunk()) |got| try std.testing.expectEqual([2]usize{ 16, 0 }, got);
+    try t.pause();
+    try std.testing.expect(try Lanes.parkPrefillFn(&t.ln, &t.long));
+    try std.testing.expectEqual(Kind.fill_end, try t.r1.take());
+    try std.testing.expect(t.ln.fill == null and t.ln.parked[1] != null);
+
+    // A different slot replaces the global image view before the first continues.
+    try testBegin(&t.ln, 0, 0);
+    try std.testing.expectEqual(Kind.fill_begin, try t.r1.take());
+    const other = [_]Span{.{ .at = 1, .len = 1, .row = 0 }};
+    try t.ln.sendImages(&other, &@as([16]u8, @splat(1)));
+    try t.m0.setSpans(&other);
+    try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+    try t.ln.resumeParked(1, struct {
+        fn install(m: *Model, sp: []const Span, bytes: []const u8) !void {
+            try std.testing.expectEqualSlices(u8, &@as([32 * 16]u8, @splat(7)), bytes);
+            try m.setSpans(sp); // host equivalent of the device copy
+        }
+    }.install);
+    try std.testing.expectEqual(Kind.fill_begin, try t.r1.take());
+    try std.testing.expectEqual(Kind.fill_images, try t.r1.take());
+    try std.testing.expectEqualSlices(image_key.KeySpan, &keys, t.r1.key.spans.items);
+    try std.testing.expect(t.ln.parked[1] == null and !t.r1.passes.aside);
+    try passOn(&t.m0, 1, 8 * c, seq.items);
+    try passOn(&t.m1, 1, 8 * c, t.r1.seqs[1].items);
+    for (try t.chunk()) |got| try std.testing.expectEqual([2]usize{ 16, 16 }, got);
+    try std.testing.expectEqual(n, t.r1.chunk.start);
+}
 
 /// A sliced run with these cut-ins against the pass read whole: each chunk's picture rows on each rank, then the spans.
 fn sameAsWhole(cuts: [4]u8) !void {

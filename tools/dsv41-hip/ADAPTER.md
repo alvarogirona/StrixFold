@@ -438,6 +438,33 @@ tower on rank 0. Everything above about `text` still holds: a text rank opens, l
   a 1920x1080 picture encodes in about 2.9 s on gfx1151 (measured with the tower on the engine thread).
   PNG decodes in Zig; other formats need Python 3 with Pillow (the runtime image's `rocm10.0-vision` tag).
 
+### Long prompt prefill and retry
+
+The DeepSeek lane backend offers a resumable state to the prompt cache at
+every absolute 32,768-token boundary before the final replay window. This
+includes the window rings on both ranks, in addition to the streamed KV
+blocks. The history, final block and fine tail saves still apply. A retry
+uses the longest available matching prefix, including the model variant
+and image digests. Cross-restart reuse needs the disk cache on both ranks.
+Saves remain asynchronous and subject to cache space, queue and minimum
+length limits; a retry may use an earlier checkpoint.
+
+On HIP, `TF_FILL_ROTATE=1` (default) with a nonzero `TF_FILL_SLICE_MS`
+lets two unfinished prompts alternate at these boundaries if both fit
+the lane and KV budgets. Each keeps its own slot; neither joins decode
+until its prompt finishes. Further prompts wait for a turn to open.
+Short text cut-ins and existing decode rounds still run between slices.
+Set `TF_FILL_ROTATE=0` for the previous single-pass scheduling policy.
+Rotation improves fairness, not the total work or a client's time limit.
+
+Use `TF_DS_FILL_IMAGES=1` to slice image prompts too. Admission waits for
+the encoder. Rank 0 retains the actual BF16 rows for each long image pass
+that can rotate (up to 320 MiB per pass at 32,768 image tokens and width
+5,120). It resends those rows when resuming the slot, so a second image
+request can overwrite the shared device buffer without re-encoding the
+first request. The original image positions and cache keys stay intact,
+including when a boundary falls inside an image.
+
 ## 9. Build
 
 ### 9.1 Steps (`zig/build/hip_dsv41.zig`, wired from build.zig's `.linux` branch next to the CUDA targets)

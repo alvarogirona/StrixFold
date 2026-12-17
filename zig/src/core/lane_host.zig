@@ -58,7 +58,9 @@ pub const LaneHost = struct {
     admit_budget_ns: u64 = 0, // zero preserves drain-all admission
     pack_prompts: bool = false,
     finish_rounds: u32 = 0,
-    filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
+    filling: ?*Job = null, // current sliced prompt, including while a short text request cuts in
+    rotate_prefill: bool = false,
+    parked: ?*Job = null, // one more admitted prefill; still owns its lane but never joins decode
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
 
@@ -399,6 +401,7 @@ pub const LaneHost = struct {
             };
             if (found == null) for (h.admitted.items, 0..) |job, i| if (job.id == id) {
                 if (h.filling == job) h.filling = null; // its paused pass: the backend frees what it placed
+                if (h.parked == job) h.parked = null;
                 found = h.admitted.orderedRemove(i);
                 admitted = true;
                 break;
@@ -447,7 +450,7 @@ pub const LaneHost = struct {
             h.finish(job, .failed, "out of memory");
             return true;
         };
-        if (h.pack_prompts and h.core.backend.vtable.prefill_pair != null and h.core.log == null and
+        if (h.parked == null and h.pack_prompts and h.core.backend.vtable.prefill_pair != null and h.core.log == null and
             h.admitted.items.len < h.info_.lanes and job.request.images.len == 0 and
             job.request.structure == null and h.queued.items.len != 0)
         {
@@ -653,7 +656,8 @@ pub const LaneHost = struct {
 
     /// How long a prompt pass reads before the next round: a whole pass when no stream decodes and none may cut in.
     fn sliceNs(h: *LaneHost) u64 {
-        const alone = h.core.activeCount() == 0 and h.info_.fill_cut_in == 0;
+        const alone = h.core.activeCount() == 0 and h.info_.fill_cut_in == 0 and
+            !(h.rotate_prefill and h.core.backend.vtable.park_prefill != null and h.info_.lanes > 1);
         if (h.info_.fill_slice_ns == 0 or alone) return std.math.maxInt(u64);
         return h.info_.fill_slice_ns;
     }
@@ -670,7 +674,36 @@ pub const LaneHost = struct {
         }
     }
 
-    /// The paused pass's next slice (the rest at once when no other stream decodes now).
+    // At most two unfinished prompt passes own slots. A parked pass always gets
+    // the next turn before a new admission, even under a steady flow of arrivals.
+    fn rotate(h: *LaneHost, job: *Job) bool {
+        if (!h.rotate_prefill) return false;
+        const backend = h.core.backend;
+        const park = backend.vtable.park_prefill orelse return false;
+        const other = h.parked;
+        if (other == null) {
+            h.lock();
+            const ready = h.admitted.items.len < h.info_.lanes and !h.waitsForRoom() and h.firstReady() != null;
+            h.unlock();
+            if (!ready) return false;
+        }
+        if (!(park(backend.ptr, &job.stream) catch |err| {
+            h.failAll(h.words(err));
+            return true;
+        })) return false;
+        job.reported(); // another lookup may evict the restored entry
+        h.parked = job;
+        h.filling = other;
+        if (other) |next| {
+            h.passes += 1;
+            h.fillMore(next);
+        } else {
+            _ = h.admitOne();
+        }
+        return true;
+    }
+
+    /// The paused pass's next slice, restoring its backend view if parked.
     fn fillMore(h: *LaneHost, job: *Job) void {
         const done = h.core.fillStream(&job.stream, h.sliceNs(), false) catch |e| {
             h.filling = null;
@@ -684,7 +717,7 @@ pub const LaneHost = struct {
 
     fn failedPass(h: *LaneHost, job: *Job, e: anyerror) bool {
         if (e == error.Cancelled) return h.cancel(job);
-        if (e == error.ContextFull and (h.core.activeCount() > 0 or h.filling != null)) return h.requeue(job);
+        if (e == error.ContextFull and (h.core.activeCount() > 0 or h.filling != null or h.parked != null)) return h.requeue(job);
         // a cut-in whose kept state went at its placement (the family refused before any frame): it waits for the pass
         if (e == error.KeptStateLost and h.filling != null and h.filling != job) {
             job.waits_pass = h.passes;
@@ -870,7 +903,12 @@ pub const LaneHost = struct {
         while (true) {
             if (h.core.activeCount() == 0) h.releaseTower(); // before admission and any idle wait (after failAll too)
             h.takeCancels();
-            if (h.filling == null) {
+            if (h.filling == null and h.parked != null) {
+                h.filling = h.parked;
+                h.parked = null;
+                h.passes += 1;
+                h.fillMore(h.filling.?);
+            } else if (h.filling == null) {
                 h.admitReady();
             } else h.cutIn(); // one a pause: the paused pass reads its next slice after this round
             h.noteLive();
@@ -883,7 +921,7 @@ pub const LaneHost = struct {
                 h.closeAll();
                 continue;
             }
-            if (h.core.activeCount() == 0 and h.filling == null) {
+            if (h.core.activeCount() == 0 and h.filling == null and h.parked == null) {
                 if (h.cancels.items.len == 0 and (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes))
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
                 h.unlock();
@@ -902,7 +940,7 @@ pub const LaneHost = struct {
                 var i: usize = 0;
                 while (i < h.admitted.items.len) {
                     const job = h.admitted.items[i];
-                    if (job != h.filling and h.deliver(job)) {
+                    if (job != h.filling and job != h.parked and h.deliver(job)) {
                         h.lock();
                         _ = h.admitted.orderedRemove(i);
                         h.unlock();
@@ -923,12 +961,13 @@ pub const LaneHost = struct {
                 h.info_.fill_rounds;
             if (stepped and rounds < target) continue;
             rounds = 0;
-            h.fillMore(job);
+            if (!h.rotate(job)) h.fillMore(job);
         }
     }
 
     /// A failed round ends every job it admitted, with the backend's error; the list is taken whole, not copied.
     pub fn failAll(h: *LaneHost, message: []const u8) void {
+        h.parked = null;
         h.filling = null; // (its stream is released with the others)
         h.lock();
         var jobs = h.admitted;
@@ -944,6 +983,7 @@ pub const LaneHost = struct {
     /// Ends every queued and admitted job cancelled (the cancellations named before it first), copying nothing.
     pub fn closeAll(h: *LaneHost) void {
         h.takeCancels();
+        h.parked = null;
         h.filling = null; // (its stream is released with the others)
         h.lock();
         var queued = h.queued;

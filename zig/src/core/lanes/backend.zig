@@ -51,6 +51,9 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// prefill in slices (the first call places it): chunks for up to budget_ns, true once the prompt is in.
         prefill_slice: ?*const fn (ptr: *anyopaque, s: *Stream, budget_ns: u64) anyerror!bool = null,
+        /// Park a paused prefill at a safe boundary, keeping its slot for a later prefill_slice.
+        /// False leaves the current pass untouched. Release also accepts a parked stream.
+        park_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!bool = null,
         /// Two complete prompt passes, or false to retry both via ordinary admission.
         prefill_pair: ?*const fn (ptr: *anyopaque, pair: [2]*Stream) anyerror!bool = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
