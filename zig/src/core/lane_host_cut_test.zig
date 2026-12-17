@@ -669,7 +669,8 @@ fn warmTurnCutsIn(turn: Turn) !void {
     defer core.deinit();
     var store = pc.Store.init(gpa, .{ .ptr = &target, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop, .resumes = StaleSnaps.resumes, .live = StaleSnaps.live } }, .{ .min_gap = 4, .min_prompt = 0 }, 1 << 20);
     defer store.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 8 });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = 4 });
+    host.cached_cut_in = 7;
     host.cache = &store;
     try host.start();
     defer host.stop();

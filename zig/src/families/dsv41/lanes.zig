@@ -1111,7 +1111,11 @@ pub const Lanes = struct {
     /// A cut-in: the paused pass keeps its slot, extent, ids and disk pass, and waits for the pass of `s` to end.
     fn setAside(self: *Lanes, s: *const lanes.Stream) !void {
         const f = self.fill.?;
-        if (!f.paused or self.held != null or s.images.len > 0) return error.FillBusy;
+        if (!f.paused or self.held != null) return error.FillBusy;
+        for (s.images) |img| {
+            if (s.reuse.saved == null or @as(usize, img.at) + img.tokens > s.reuse.at)
+                return error.KeptStateLost;
+        }
         var lb: [256]u8 = undefined;
         std.log.info("{s}", .{cutInLine(&lb, self.step, s.prompt_len, f)});
         self.held = f; // (away once the cut-in's fill_begin went out: beginPass; a refusal before it changes nothing)
@@ -1206,6 +1210,8 @@ pub const Lanes = struct {
             };
         }
         kept = placed.kept;
+        if (cut and s.images.len != 0 and (kept == null or kept.?.at != s.reuse.at))
+            return error.KeptStateLost;
         if (self.peer != null) {
             var rb: [192]u8 = undefined;
             const detail: []const u8 = (if (kept) |sn| (if (moved)

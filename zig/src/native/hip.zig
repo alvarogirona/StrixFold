@@ -213,6 +213,7 @@ const Host = struct {
         const rotate = (try envNumber(getenv("TF_FILL_ROTATE"))) orelse 1;
         if (rotate > 1) return error.BadFillRotation;
         h.host.rotate_prefill = rotate == 1;
+        h.host.cached_cut_in = (try envNumber(getenv("TF_FILL_CACHED_CUT_IN"))) orelse 4096;
         if (getenv("TF_DS_CONTEXT_BATCH")) |v| h.host.context_batch = std.mem.eql(u8, v, "1");
         if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
         if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");

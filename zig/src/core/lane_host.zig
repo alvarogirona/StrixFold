@@ -60,6 +60,7 @@ pub const LaneHost = struct {
     finish_rounds: u32 = 0,
     filling: ?*Job = null, // current sliced prompt, including while a short text request cuts in
     rotate_prefill: bool = false,
+    cached_cut_in: u32 = 0, // extra allowance only for verified cache hits
     parked: ?*Job = null, // one more admitted prefill; still owns its lane but never joins decode
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
@@ -481,7 +482,7 @@ pub const LaneHost = struct {
         const limit = h.info_.fill_cut_in;
         if (!h.context_batch or h.finish_rounds < h.info_.fill_rounds or limit == 0 or
             r.images.len != 0 or h.cache == null) return false;
-        const left = h.cutInSize(r, key);
+        const left = h.cutInSize(r, key, &.{});
         return left < r.prompt.len and left <= limit;
     }
 
@@ -494,7 +495,18 @@ pub const LaneHost = struct {
         return false;
     }
 
-    /// Between two slices of the paused pass, the first queued prompt with at most fill_cut_in tokens to read, whole.
+    // A cut-in must not replace the paused pass's shared image buffer.
+    fn fitsCutIn(h: *LaneHost, r: *const Request, read: usize) bool {
+        const from = r.prompt.len - read;
+        const limit = h.info_.fill_cut_in;
+        if (limit == 0) return false;
+        if (from == 0 or h.cached_cut_in == 0) return r.images.len == 0 and read <= limit;
+        if (read > @max(limit, h.cached_cut_in)) return false;
+        for (r.images) |img| if (@as(usize, img.at) + img.tokens > from) return false;
+        return true;
+    }
+
+    /// Between slices run one bounded continuation, rechecking after cache lookup.
     fn cutIn(h: *LaneHost) void {
         const most = h.info_.fill_cut_in;
         if (most == 0) return;
@@ -502,7 +514,11 @@ pub const LaneHost = struct {
             h.lock();
             const at = for (h.queued.items, 0..) |job, i| {
                 if (job.waits_pass == h.passes) continue;
-                if (job.request.images.len == 0 and h.cutInSize(job.request, job.key) <= most) break i;
+                if (job.request.images.len != 0) {
+                    if (h.cached_cut_in == 0 or job.key == null) continue;
+                    if (h.encoder(job.request)) |x| if (!x.ready(x.ctx, job.request.images)) continue;
+                }
+                if (h.fitsCutIn(job.request, h.cutInSize(job.request, job.key, job.spans))) break i;
             } else h.queued.items.len;
             if (at == h.queued.items.len or h.admitted.items.len >= h.info_.lanes or h.waitsForRoom()) return h.unlock();
             const job = h.queued.items[at];
@@ -515,7 +531,7 @@ pub const LaneHost = struct {
                 h.unlock();
                 continue;
             };
-            if (read > most) {
+            if (!h.fitsCutIn(job.request, read)) {
                 job.waits_pass = h.passes;
                 h.unlock();
                 continue;
@@ -532,11 +548,11 @@ pub const LaneHost = struct {
     }
 
     /// A text cut-in's read: the prompt past the longest state it would resume (peeked: no family call).
-    fn cutInSize(h: *LaneHost, r: *const Request, key: ?[]const u32) usize {
+    fn cutInSize(h: *LaneHost, r: *const Request, key: ?[]const u32, spans: []const pc.KeySpan) usize {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        if (key) |ids| return r.prompt.len - store.peekSealed(ids, &.{}, r.chunks);
+        if (key) |ids| return r.prompt.len - store.peekSealed(ids, spans, r.chunks);
         return readSize(store, r);
     }
 
@@ -642,6 +658,11 @@ pub const LaneHost = struct {
         const r = job.request;
         h.prepare(job, false) catch |err| return h.drop(job, h.words(err));
         const cut = h.filling != null;
+        // A failed lookup during prepare must not turn a warm admission into a cold read.
+        if (cut and !h.fitsCutIn(r, r.prompt.len - job.stream.reuse.at)) {
+            job.waits_pass = h.passes;
+            return h.putBack(job);
+        }
         if (!cut and h.loneFits(job)) return h.runLone(job, job.began);
         const done = h.core.fillStream(&job.stream, budget_ns, true) catch |e| return h.failedPass(job, e);
         if (!done) {
@@ -1103,6 +1124,24 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.cancelled, lone.wait());
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
+}
+
+test "cached cut-ins require a bounded suffix and all image rows in the prefix" {
+    var h: LaneHost = undefined;
+    h.info_ = .{ .lanes = 3, .fill_cut_in = 1024 };
+    h.cached_cut_in = 4096;
+    const ids: [8192]u32 = @splat(1);
+    var r: Request = .{ .prompt = &ids, .max_tokens = 1 };
+    try std.testing.expect(h.fitsCutIn(&r, 2528));
+    try std.testing.expect(!h.fitsCutIn(&r, 4097));
+    r.prompt = ids[0..2528];
+    try std.testing.expect(!h.fitsCutIn(&r, 2528));
+    r.prompt = &ids;
+    r.images = &.{.{ .at = 4096, .tokens = 1024, .bytes = "picture" }};
+    try std.testing.expect(h.fitsCutIn(&r, 3072));
+    try std.testing.expect(!h.fitsCutIn(&r, 3073));
+    h.cached_cut_in = 0;
+    try std.testing.expect(!h.fitsCutIn(&r, 512));
 }
 
 test { _ = @import("lane_host_test.zig"); }
