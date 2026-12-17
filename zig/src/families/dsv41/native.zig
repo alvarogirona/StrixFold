@@ -251,15 +251,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.encoder = null;
     if (gpu.features.vision and gpu.backend == .hip) if (st.vision) |v| {
         const enc = try gpa.create(encoder_mod.Encoder);
+        errdefer gpa.destroy(enc);
         enc.* = .init(gpa, io, v.encoderTower(), st.m.image_rows);
         enc.options = .{
             .rows_cache_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_CACHE_MIB")) catch return error.BadImageRowsCache,
             .rows_budget_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_BUDGET_MIB")) catch return error.BadImageRowsBudget,
         };
-        enc.start() catch |err| {
-            gpa.destroy(enc);
-            return err;
-        };
+        if (getenv("TF_DS_IMAGE_ROWS_DIR")) |cache_dir| {
+            const id = getenv("TF_DS_IMAGE_ROWS_ID") orelse return error.BadImageCacheIdentity;
+            var identity: [32]u8 = undefined;
+            if (cache_dir.len == 0 or id.len != 64) return error.BadImageCacheIdentity;
+            _ = std.fmt.hexToBytes(&identity, id) catch return error.BadImageCacheIdentity;
+            enc.options.disk = .{ .dir = cache_dir, .identity = identity };
+        }
+        try enc.start();
         st.encoder = enc;
     };
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);

@@ -322,6 +322,33 @@ pub fn digestOf(b: u8) lanes.image_key.Digest {
     return @splat(b);
 }
 
+test "a repeated picture survives encoder restart without another tower call" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var fake: Fake = .{};
+    var first: std.ArrayList(u8) = .empty;
+    defer first.deinit(gpa);
+    for (0..2) |i| {
+        var e = Encoder.init(gpa, io, fake.tower(), 64);
+        e.options.disk = .{ .dir = path, .identity = @splat(1) };
+        try e.start();
+        defer e.stop();
+        var woken: Woken = .{};
+        const a = [_]Image{.{ .at = @intCast(i), .tokens = 2, .bytes = &.{ 2, 7 }, .digest = digestOf(7) }};
+        try e.submit(&a, 0, woken.wake());
+        waitReady(&e, &a);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        _ = try e.take(&a, 0, gpa, &out);
+        e.forget(&a);
+        try std.testing.expectEqual(1, fake.encodes.load(.acquire));
+        if (i == 0) try first.appendSlice(gpa, out.items) else try std.testing.expectEqualSlices(u8, first.items, out.items);
+    }
+}
+
 test "rows cache: a second request with the same picture encodes nothing and gets equal rows; off, it encodes again" {
     const gpa = std.testing.allocator;
     for ([_]usize{ 64, 0 }) |cap| {

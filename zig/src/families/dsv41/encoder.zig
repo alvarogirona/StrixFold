@@ -62,6 +62,7 @@ const Job = struct {
 
 /// Settings the engine reads at start (native.zig); the defaults are the encoder without them.
 pub const Options = struct {
+    disk: ?@import("image_disk.zig").ImageDisk = null,
     rows_cache_bytes: usize = 0, // TF_DS_IMAGE_ROWS_CACHE_MIB: encoded rows kept by picture digest (0: none)
     rows_budget_bytes: usize = 0, // TF_DS_IMAGE_ROWS_BUDGET_MIB: rows the jobs hold together, allocation to free (0: none)
 };
@@ -342,7 +343,7 @@ pub const Encoder = struct {
     }
 
     fn logJob(e: *const Encoder, j: *const Job) void {
-        if (e.cache.cap == 0) return;
+        if (e.cache.cap == 0 and e.options.disk == null) return;
         const c = j.counts;
         std.log.info("encoder: pictures={d} encoded={d} cached={d} skipped={d} ms={d}", .{ j.pics.len, c.encoded, c.cached, c.skipped, @divTrunc(e.now() - j.since, std.time.ns_per_ms) });
     }
@@ -434,6 +435,24 @@ pub const Encoder = struct {
 
     /// One picture through the gate (prepared from its source first if sent so), its rows kept, its payload freed.
     fn picture(e: *Encoder, j: *Job, p: *Pic) !Pass {
+        // Disk I/O stays on the encoder thread, outside the queue mutex and GPU gate.
+        if (e.options.disk) |disk| if (p.digest) |digest| {
+            const size = p.want * e.tower.row_bytes;
+            const space = j.rows.unusedCapacitySlice();
+            if (size <= space.len and disk.load(digest, p.want, space[0..size])) {
+                const begin = j.rows.items.len;
+                j.rows.items.len += size;
+                p.range = .{ begin, begin + size };
+                p.tokens = p.want;
+                e.lock();
+                defer e.unlock();
+                e.gpa.free(p.data);
+                p.data = &.{};
+                j.counts.cached += 1;
+                e.cache.put(e.gpa, &digest, p.want, space[0..size]);
+                return .go;
+            }
+        };
         const payload = if (p.lazy) try e.prepared(p) else p.data;
         defer if (p.lazy) e.gpa.free(payload);
         {
@@ -444,6 +463,11 @@ pub const Encoder = struct {
             p.tokens = try e.tower.rows(e.tower.ctx, payload, e.gpa, &j.rows, .{ .gate = &e.gate });
             p.range = .{ begin, j.rows.items.len };
         }
+        if (e.options.disk) |disk| if (p.digest) |digest| {
+            const bytes = j.rows.items[p.range[0]..p.range[1]];
+            if (p.tokens == p.want and bytes.len == p.want * e.tower.row_bytes)
+                disk.save(digest, p.want, bytes);
+        };
         e.lock();
         defer e.unlock();
         e.gpa.free(p.data);

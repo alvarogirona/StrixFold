@@ -465,6 +465,36 @@ request can overwrite the shared device buffer without re-encoding the
 first request. The original image positions and cache keys stay intact,
 including when a boundary falls inside an image.
 
+### Cached follow-ups and image reuse
+
+On the HIP head, `TF_FILL_CACHED_CUT_IN` defaults to 4096 fresh tokens.
+With slicing and `TF_FILL_CUT_IN` enabled, a verified resident prefix can
+qualify a larger follow-up between slices even during two long prefills.
+Cold text retains the ordinary limit. Set the cached option to 0 for
+the previous text-only policy. A cut-in runs whole, so increasing the
+limit can increase gaps for decoding clients. Images must all end within
+the restored prefix: a new picture still needs regular admission.
+
+For pictures outside the restored KV, the HIP head checks its RAM cache
+(`TF_DS_IMAGE_ROWS_CACHE_MIB`, e.g. 256) then optional local disk before
+running the tower. To enable disk reuse across model unloads:
+
+- Set `TF_DS_IMAGE_ROWS_DIR` to an existing private writable directory on
+  persistent storage, dedicated to one encoder process. Use mode 0700.
+- Set `TF_DS_IMAGE_ROWS_ID` to a 64-hex digest covering the tower weights,
+  projection, preprocessing version, executable and kernel kit. Regenerate
+  it whenever these change. The operator provides this identity; the
+  runtime does not rehash model weights. Unset the directory to disable.
+
+Each of 128 slots holds up to 10 MiB plus a 64-byte header (about 1.25 GiB
+total plus one temporary file). Collisions replace entries. The key covers
+identity, prepared image digest and row count. A failed read or checksum
+causes a normal encode. Writes are best effort on the encoder thread.
+Treat embeddings as sensitive: they are shared across requests, unencrypted
+and persist until overwritten or the dedicated directory is cleared.
+Use separate directories across trust boundaries. Encoder logs count RAM
+and disk hits together as cached; skipped pictures were covered by KV.
+
 ## 9. Build
 
 ### 9.1 Steps (`zig/build/hip_dsv41.zig`, wired from build.zig's `.linux` branch next to the CUDA targets)
