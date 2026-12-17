@@ -708,7 +708,7 @@ fn pathKey(key: []const u32, spans: []const image_key.KeySpan) u64 {
 
 /// The ids a stream's kept states are keyed by: its prompt's, or with images the host's key (null: none made).
 fn keyOf(s: *const lanes.Stream) ?[]const u32 {
-    if (s.images.len == 0) return s.prompt();
+    if (s.images.len == 0 and !s.edited) return s.prompt();
     return if (s.cache_key.len == s.prompt_len and s.cache_spans.len == s.images.len) s.cache_key else null;
 }
 
@@ -953,6 +953,7 @@ pub const Lanes = struct {
 
     fn prefillPair(self: *Lanes, pair: [2]*lanes.Stream) !bool {
         const m = self.m;
+        if (pair[0].edited != pair[1].edited) return false;
         if (self.fill != null or self.held != null or self.prof != null) return false;
         for (pair) |s| {
             if (s.images.len != 0 or s.structure != null or s.isCancelled() or
@@ -1153,7 +1154,9 @@ pub const Lanes = struct {
             }
         }
         // the pictures (spans, digests): rank 1 keys its disk states as rank 0 does (its sequence holds -1 there)
-        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{});
+        if (s.edited and m.edit_model == null) return error.MissingEdit;
+        m.slot_edits[slot] = s.edited;
+        try self.beginPass(slot, base, seq.items, if (keyed) s.cache_spans else &.{}, s.edited);
         try m.fillBegin(slot, base);
         const replay = len -| m.cfg.window;
         var start: usize = 0;
@@ -1215,10 +1218,10 @@ pub const Lanes = struct {
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
-    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan) !void {
+    fn beginPass(self: *Lanes, slot: usize, base: usize, ids: []const i32, spans: []const image_key.KeySpan, edited: bool) !void {
         const gpa = self.gpa;
         if (try self.begin(.fill_begin)) {
-            try self.wire.int(gpa, u32, @intCast(slot));
+            try self.wire.int(gpa, u32, @as(u32, @intCast(slot)) | if (edited) edit_flag else 0);
             try self.wire.int(gpa, u64, base);
             try self.wire.ids(gpa, ids);
             try fill_spans.write(&self.wire, gpa, spans);
@@ -1381,10 +1384,32 @@ pub const Lanes = struct {
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-        return verify(ptr, windows, out) catch |err| {
+        return verifyVariants(ptr, windows, out) catch |err| {
             ended(err);
             return err;
         };
+    }
+
+    // Keep the scheduler's one logical round, including all pending draft windows.
+    // Verified contains slices into the original output, not owned token buffers.
+    fn verifyVariants(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+        if (windows.len == 0 or windows.len > max_streams) return error.BadRound;
+        const first = windows[0].stream.edited;
+        for (windows[1..]) |w| {
+            if (w.stream.edited != first) break;
+        } else return verify(ptr, windows, out);
+        var group: [max_streams]be.Window = undefined;
+        var results: [max_streams]be.Verified = undefined;
+        for ([_]bool{ first, !first }) |edited| {
+            var n: usize = 0;
+            for (windows, out) |w, v| {
+                if (w.stream.edited != edited) continue;
+                group[n] = w;
+                results[n] = v;
+                n += 1;
+            }
+            try verify(ptr, group[0..n], results[0..n]);
+        }
     }
 
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
@@ -2179,9 +2204,13 @@ const FollowKey = struct {
     }
 };
 
-/// Rank 1's fill_begin up to the model: the pass's slot, ids and pictures, sf-disk's pass on them unless a cut-in's.
-fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize } {
-    const slot: usize = try r.int(u32);
+// Bind the variant once per slot assignment. A legacy peer rejects the high bit
+// as an invalid slot; the dual handshake also differs from single-edit builds.
+const edit_flag: u32 = 1 << 31;
+fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.ArrayList(i32), disk: ?*disk_mod.Disk, passes: *const Passes, key: *FollowKey) !struct { slot: usize, base: usize, edited: bool } {
+    const raw = try r.int(u32);
+    const edited = raw & edit_flag != 0;
+    const slot: usize = raw & ~edit_flag;
     const base: usize = @intCast(try r.int(u64));
     if (slot >= max_streams) return error.BadSlot;
     try r.ids(gpa, &seqs[slot]);
@@ -2191,9 +2220,10 @@ fn followBegin(gpa: std.mem.Allocator, r: *Reader, seqs: *[max_streams]std.Array
     try r.end();
     if (!passes.aside) if (disk) |d| {
         try fill_spans.keyIds(gpa, seq, key.spans.items, &key.ids);
+        if (edited) image_key.tagEdit(key.ids.items);
         d.beginPass(std.mem.sliceAsBytes(key.ids.items), key.spans.items);
     };
-    return .{ .slot = slot, .base = base };
+    return .{ .slot = slot, .base = base, .edited = edited };
 }
 
 /// Rank 1's model on a pass's slot, extent and ids (fill_begin, and fill_resume for a pass set aside).
@@ -2610,6 +2640,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .fill_begin => {
                 const b = try followBegin(gpa, &r, &seqs, held.disk, &passes, &pictures);
                 slot = b.slot;
+                if (b.edited and m.edit_model == null) return error.MissingEdit;
+                m.slot_edits[slot] = b.edited;
                 dropImageRows(gpa, &img_rows, img_keep);
                 notePass(m, step - 1, 1, seqs[slot].items.len, slot, b.base, "");
                 try followView(m, &seqs, slot, b.base);
@@ -3518,7 +3550,7 @@ const PassDisk = struct {
 /// Rank 0's fill_begin for the prompt in `slot`, as fillStart sends it, and its own model on that pass.
 fn testBegin(ln: *Lanes, slot: usize, base: usize) !void {
     const step = ln.step;
-    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}); // (a text prompt: no pictures)
+    try ln.beginPass(slot, base, ln.seqs[slot].items, &.{}, false); // (a text prompt: no pictures)
     try std.testing.expectEqual(step + 1, ln.step);
     if (ln.passDisk()) |d| d.beginPass(std.mem.sliceAsBytes(ln.seqs[slot].items), &.{});
     try ln.m.fillBegin(slot, base);

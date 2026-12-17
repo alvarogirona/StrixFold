@@ -131,6 +131,7 @@ pub const Engine = struct {
     exact: *const exact.Exact,
     c: *const Config,
     w: *const weights.Weights,
+    base_view: bool = false,
     world: usize,
     plain: Rope,
     compressed: Rope,
@@ -334,7 +335,9 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
+        var ex = l0.experts;
+        // A dual view may also launch the final shared entry in a fused pass.
+        if (l0.shared != null and ex.shared_down[0] != 0) ex.count += 1;
         const sl = e.slots();
         var ch: Chunk = undefined;
         ch.spans = &.{};

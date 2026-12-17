@@ -174,6 +174,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    dual: bool = false,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -550,7 +551,12 @@ const Loader = struct {
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+        // Dual serving keeps the shared expert as the final table entry for stock
+        // launches. Edited launches use only the routed prefix plus strip-layout
+        // copies of the shared linears; the much larger routed weights are shared.
+        const both = L.dual and w2_edit != null;
+        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !both);
+        if (both) lay.experts.count -= 1;
         if (shared_alone) {
             var pb: [256]u8 = undefined;
             lay.shared = .{
@@ -585,9 +591,28 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadVariants(gpa, d, src, c, s, dspark, edits, false);
+}
+
+/// Non-owning base view of a dual load. Only the original Weights owns GPU buffers.
+pub fn baseView(a: std.mem.Allocator, edited: *const Weights) !Weights {
+    var base = edited.*;
+    base.layers = try a.dupe(Layer, edited.layers);
+    for (base.layers) |*lay| {
+        lay.wo_b_edit = null;
+        if (lay.shared) |sh| if (sh.edit != null) {
+            std.debug.assert(lay.experts.shared_down[0] != 0);
+            lay.experts.count += 1;
+            lay.shared = null;
+        };
+    }
+    return base;
+}
+
+pub fn loadVariants(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File, dual: bool) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .dual = dual };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);

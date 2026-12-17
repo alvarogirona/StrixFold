@@ -1202,7 +1202,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
 
-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0, base_view: bool = false };
 
     fn keyFor(rows: usize, bucket: usize, stretch_id: u32, head: HeadMode, want: u8, has_head: bool) Key {
         var key: Key = .{ .rows = @intCast(rows), .bucket = bucket, .stretch = stretch_id };
@@ -1306,7 +1306,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            const key = Graphs.keyFor(R, rd.bucket, sn, rd.head, rd.want, end == w.layers.len and two2d(e) == null);
+            var key = Graphs.keyFor(R, rd.bucket, sn, rd.head, rd.want, end == w.layers.len and two2d(e) == null);
+            key.base_view = e.base_view;
             try graphs.?.run(key, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);

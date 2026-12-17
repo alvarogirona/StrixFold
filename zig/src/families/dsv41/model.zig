@@ -192,6 +192,9 @@ pub const Model = struct {
     cache_file: std.Io.File,
     ix: rank_cache.Index,
     w: weights.Weights,
+    base_view: ?weights.Weights = null,
+    edit_model: ?[]const u8 = null,
+    slot_edits: [max_streams]bool = @splat(false),
     fan: fan_mod.Fan,
     nccl: Nccl, // CUDA: the communicator behind `coll`
     coll: coll.Coll, // the TP collectives the engine calls
@@ -315,6 +318,10 @@ pub const Model = struct {
         m.aux = .{};
         m.dk = null;
         m.edit_id = ""; // (m.* is undefined: field defaults do not apply)
+        m.base_view = null;
+        m.slot_edits = @splat(false);
+        m.edit_model = if (std.c.getenv("TF_DS_EDIT_MODEL")) |v| std.mem.span(v) else null;
+        if (m.edit_model) |id| if (id.len == 0 or gpu.backend != .hip or std.mem.indexOfAny(u8, id, " \t\r\n") != null) return error.BadEditModel;
         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
         m.spans = .empty;
         m.img_buf = null;
@@ -434,9 +441,16 @@ pub const Model = struct {
             if (sp.pair != null) return error.NotPortedYet;
             edits = try edit_mod.File.open(gpa, io, std.mem.span(v));
             try edits.?.check(c.layers, c.hidden);
-            m.edit_id = try a.dupe(u8, edits.?.sha256[0..16]);
+            if (std.c.getenv("TF_DS_EDIT_SHA256")) |hash| {
+                if (!std.mem.eql(u8, std.mem.span(hash), &edits.?.sha256)) return error.EditHashMismatch;
+            }
+            m.edit_id = if (m.edit_model != null)
+                try std.fmt.allocPrint(a, "dual1-{s}", .{edits.?.sha256[0..16]})
+            else
+                try a.dupe(u8, edits.?.sha256[0..16]);
         };
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null);
+        if (m.edit_model != null and edits == null) return error.MissingEdit;
+        m.w = try weights.loadVariants(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, if (edits) |*x| x else null, m.edit_model != null);
         errdefer m.w.deinit();
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
@@ -693,7 +707,22 @@ pub const Model = struct {
             m.cand_buf = null;
         };
         m.cand_fell_back = false;
+        if (m.edit_model != null) {
+            if (n_edits == 0) return error.MissingEdit;
+            // Copy descriptors only after loading image routing biases. All scratch
+            // and grouped linear counters were sized using the edited layers.
+            m.base_view = try weights.baseView(a, &m.w);
+            try m.selectVariant(false);
+        }
         return m;
+    }
+
+    /// Only the single GPU submission thread switches views, never the HTTP workers.
+    fn selectVariant(m: *Model, edited: bool) !void {
+        if (m.base_view) |*base| {
+            m.eng.w = if (edited) &m.w else base;
+            m.eng.base_view = !edited;
+        } else if (edited) return error.MissingEdit;
     }
 
     pub fn close(m: *Model) void {
@@ -1096,6 +1125,7 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head. pre_read: rank
     /// 0's preRead for this chunk, which its frame carries to every rank (it orders a split chunk's Engram gathers).
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, pre_read: bool) !bool {
+        try m.selectVariant(m.slot_edits[m.fill_slot]);
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         if (m.split_min > 0) {
             const enc = replay -| start;
@@ -1157,6 +1187,9 @@ pub const Model = struct {
     /// Two independent prompt chunks. Only the routed expert pass shares rows;
     /// all recurrent state, compressor offsets, attention and draft rings stay local.
     pub fn fillPair(m: *Model, inputs: [2]PackedInput) !void {
+        for (inputs) |p| if (p.slot >= m.streams) return error.BadSlot;
+        if (m.slot_edits[inputs[0].slot] != m.slot_edits[inputs[1].slot]) return error.MixedVariant;
+        try m.selectVariant(m.slot_edits[inputs[0].slot]);
         const e = &m.eng;
         const c = e.c;
         if (inputs[0].slot == inputs[1].slot) return error.BadSlot;
@@ -1595,6 +1628,14 @@ pub const Model = struct {
     /// decision: .full when any row's consumer reads the full logits); TF_DS_HEAD_ARGMAX=off forces .full and =check runs
     /// the full gather beside the halves' merge and compares the two.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
+        if (rows.slots) |slots| {
+            if (slots.len == 0) return error.BadSlot;
+            for (slots) |slot| {
+                if (slot < 0 or slot >= m.streams) return error.BadSlot;
+                if (m.slot_edits[@intCast(slot)] != m.slot_edits[@intCast(slots[0])]) return error.MixedVariant;
+            }
+            try m.selectVariant(m.slot_edits[@intCast(slots[0])]);
+        }
         const e = &m.eng;
         const R = rows.ids.len;
         m.read_ready = .none;
