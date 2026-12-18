@@ -624,10 +624,16 @@ pub const Chunk = struct {
             // a dense indexer wk (the 1214 pack) rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
             var dense_n: usize = 0;
             for (e.w.layers) |lay| {
+                if (lay.comp_wkv) |cw| {
+                    if (cw.dense != 0 and lay.ratio == 1) dense_n = @max(dense_n, cw.n);
+                }
                 const l = lay.idx_wk orelse continue;
                 if (l.dense != 0) dense_n = @max(dense_n, l.n);
             }
             if (e.w.dspark) |ds| for (ds.blocks) |lay| {
+                if (lay.comp_wkv) |cw| {
+                    if (cw.dense != 0 and lay.ratio == 1) dense_n = @max(dense_n, cw.n);
+                }
                 const l = lay.idx_wk orelse continue;
                 if (l.dense != 0) dense_n = @max(dense_n, l.n);
             };
@@ -959,6 +965,12 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
 
 /// Batched prompt mm for 2..4 dense EXL3 projections sharing the same row count (> 128).
 fn mmBatch(e: *const Engine, ch: *const Chunk, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, out_types: []const tri_markov.OutType, oss: []const usize) !void {
+    // Mia compressor weights can be dense. The EXL3 fallback still rotates
+    // every input using quantization tables that dense weights do not have.
+    for (ls) |l| if (l.dense != 0) {
+        for (ls, 0..) |member, i| try mm(e, ch, member, xs[i], ldxs[i], outs[i], out_types[i], oss[i]);
+        return;
+    };
     try exl3_prefill.matmulBatch(e.pf, e.t, ch.ws, ls, xs, .bf16, ldxs, outs, out_types, oss, ch.n);
 }
 
