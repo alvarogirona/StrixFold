@@ -397,7 +397,16 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    // Mia 1214 includes K2=5 experts. Only take the tiled path when every
+    // specialization is available; otherwise use the grouped HIP kernels.
+    if (k.pf) |*pf| {
+        if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| {
+            var supported = true;
+            for (plan.k2_gu[0..plan.n_gu]) |k2| supported = supported and pf.gu[plan.nm][k2] != null;
+            for (plan.k2_d[0..plan.n_d]) |k2| supported = supported and pf.down[plan.nm][k2] != null;
+            if (supported) return promptPf(pf, s, plan);
+        }
+    }
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);

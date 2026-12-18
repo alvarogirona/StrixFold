@@ -58,11 +58,14 @@
     {"id": "glue.bf16_to_f32", "symbol": "tf_ds_glue_bf16_to_f32", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.f16_to_f32", "symbol": "tf_ds_glue_f16_to_f32", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.add2_bf16", "symbol": "tf_ds_glue_add2_bf16", "block": [256, 1, 1], "numerics": "add2_bf16"},
+    {"id": "glue.add_f32", "symbol": "tf_ds_glue_add_f32", "block": [256, 1, 1], "numerics": "add_f32"},
     {"id": "glue.scatter_rows", "symbol": "tf_ds_glue_scatter_rows", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.gather_rows", "symbol": "tf_ds_glue_gather_rows", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.strided_copy", "symbol": "tf_ds_glue_strided_copy", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.copy_rows16", "symbol": "tf_ds_glue_copy_rows16", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.argmax_rows", "symbol": "tf_ds_glue_argmax_rows", "block": [1024, 1, 1], "numerics": "argmax_first_index"},
+    {"id": "glue.argmax_half", "symbol": "tf_ds_glue_argmax_half", "block": [1024, 1, 1], "numerics": "argmax_first_index"},
+    {"id": "glue.head_merge", "symbol": "tf_ds_glue_head_merge", "block": [32, 1, 1], "numerics": "argmax_first_index"},
     {"id": "glue.clock", "symbol": "tf_ds_glue_clock", "block": [32, 1, 1], "numerics": "clock_ns", "feature": "profile"}
    ]
   },
@@ -196,6 +199,10 @@
     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k4", "spec": {"k2": 4, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k4", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k4", "spec": {"k2": 4, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k5", "spec": {"k2": 5, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k5", "spec": {"k2": 5, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k5", "spec": {"k2": 5, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
+    {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down128_k5", "spec": {"k2": 5, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu64_k6", "spec": {"k2": 6, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.down", "symbol": "tf_ds_exl3_pf_experts_down64_k6", "spec": {"k2": 6, "cb": 2, "nm": 64}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
     {"id": "exl3.pf_experts.gu", "symbol": "tf_ds_exl3_pf_experts_gu128_k6", "spec": {"k2": 6, "cb": 2, "nm": 128}, "block": [256, 1, 1], "numerics": "exl3.experts_grouped"},
@@ -266,7 +273,8 @@
    "kernels": [
     {"id": "dense.gemv", "symbol": "tf_ds_dense_gemv", "block": [256, 1, 1], "numerics": "dense_bf16_gemv_row_invariant"},
     {"id": "dense.swiglu", "symbol": "tf_ds_dense_swiglu", "block": [256, 1, 1], "numerics": "swiglu_bf16"},
-    {"id": "dense.edit", "symbol": "tf_ds_dense_edit", "block": [256, 1, 1], "numerics": "rank1_edit_fp32_row_invariant"}
+    {"id": "dense.edit", "symbol": "tf_ds_dense_edit", "block": [256, 1, 1], "numerics": "rank1_edit_fp32_row_invariant"},
+    {"id": "dense.edit_k", "symbol": "tf_ds_dense_edit_k", "block": [256, 1, 1], "numerics": "rankk_edit_fp32_row_invariant"}
    ]
   },
   {

@@ -371,6 +371,106 @@ test "reasoning chunks that wait in the queue while the stream is silent get kee
 const tool_body = "{\"model\":\"test-model\",\"max_tokens\":200,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
     "\"tools\":[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}]}";
 
+const ds = "\u{ff5c}DSML\u{ff5c}";
+const ds_head = "Ready.\n\n<" ++ ds ++ " calls>\n<" ++ ds ++ " invoke name=\"f\">\n<" ++ ds ++ " parameter name=\"x\" string=\"true\">";
+const ds_tail = "</" ++ ds ++ " parameter>\n</" ++ ds ++ " invoke>\n</" ++ ds ++ " calls>";
+const ds_body = "{\"model\":\"test-model\",\"max_tokens\":512,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}";
+
+fn dsWire(path: []const u8, body: []const u8, tail: []const u8) ![]u8 {
+    return dsWireMode(path, body, tail, false);
+}
+
+fn dsWireMode(path: []const u8, body: []const u8, tail: []const u8, thinking: bool) ![]u8 {
+    var text: TestText = .{};
+    const head = if (thinking) "Plan.</think>" ++ ds_head else ds_head;
+    var backend: ScriptEngine = .{ .head = head, .steps = 6, .step_ms = 0, .tail = tail };
+    var config = quiet;
+    config.enable_thinking = thinking;
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), config, null);
+    defer srv.deinit();
+    srv.dialect = .deepseek_v41;
+    return wire(srv, &backend, path, body);
+}
+
+test "DeepSeek chat streams argument fragments, a single role and call id, then one finish" {
+    try expectDsFragments(false);
+    try expectDsFragments(true);
+}
+
+fn expectDsFragments(thinking: bool) !void {
+    const body = try dsWireMode("/v1/chat/completions", ds_body, ds_tail, thinking);
+    defer std.testing.allocator.free(body);
+    errdefer std.debug.print("{s}\n", .{body});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var args: std.ArrayList(u8) = .empty;
+    var roles: usize = 0;
+    var heads: usize = 0;
+    var pieces: usize = 0;
+    var reasoning: usize = 0;
+    var endings: usize = 0;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: ") or std.mem.eql(u8, line, "data: [DONE]")) continue;
+        const event = (try json.parse(a, line[6..])).ok;
+        try std.testing.expect(!event.has("error"));
+        const choice = event.get("choices").?.array[0];
+        const delta = choice.get("delta").?;
+        if (delta.has("role")) roles += 1;
+        if (delta.strField("reasoning_content")) |r| {
+            try std.testing.expectEqualStrings("Plan.", r);
+            reasoning += 1;
+        }
+        if (choice.strField("finish_reason")) |reason| {
+            try std.testing.expectEqualStrings("tool_calls", reason);
+            try std.testing.expect(event.has("usage"));
+            endings += 1;
+        }
+        const calls = delta.get("tool_calls") orelse continue;
+        try std.testing.expectEqual(@as(usize, 0), endings);
+        const call = calls.array[0];
+        try std.testing.expectEqual(@as(i64, 0), call.get("index").?.int64().?);
+        const function = call.get("function").?;
+        if (call.has("id")) {
+            try std.testing.expectEqualStrings("f", function.strField("name").?);
+            heads += 1;
+        }
+        const piece = function.strField("arguments").?;
+        if (std.mem.eql(u8, piece, "a")) pieces += 1;
+        try args.appendSlice(a, piece);
+    }
+    try std.testing.expectEqual(@as(usize, @intFromBool(thinking)), reasoning);
+    try std.testing.expect(roles == 1 and heads == 1 and pieces == 6 and endings == 1);
+    try std.testing.expectEqualStrings("{\"x\": \"aaaaaa\"}", args.items);
+    try std.testing.expect(std.mem.endsWith(u8, body, "data: [DONE]\n\n"));
+}
+
+test "DeepSeek incomplete streamed call never finishes as a tool or leaks DSML" {
+    const body = try dsWire("/v1/chat/completions", ds_body, "");
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "incomplete or invalid streamed DeepSeek tool call") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "DSML") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"finish_reason\": \"tool_calls\"") == null);
+}
+
+test "DeepSeek argument fragments reach Messages and Responses" {
+    const messages = try dsWire("/v1/messages", tool_body, ds_tail);
+    defer std.testing.allocator.free(messages);
+    errdefer std.debug.print("{s}\n", .{messages});
+    try std.testing.expect(std.mem.count(u8, messages, "input_json_delta") >= 6);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "event: message_stop"));
+    const body = "{\"model\":\"test-model\",\"input\":\"x\",\"stream\":true,\"store\":false,\"max_output_tokens\":512," ++
+        "\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}]}";
+    const responses = try dsWire("/v1/responses", body, ds_tail);
+    defer std.testing.allocator.free(responses);
+    errdefer std.debug.print("{s}\n", .{responses});
+    try std.testing.expect(std.mem.count(u8, responses, "event: response.function_call_arguments.delta") >= 6);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, responses, "event: response.function_call_arguments.done"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, responses, "event: response.completed"));
+}
+
 /// A Messages stream's frames: a tool call (`call`), then 40 prose tokens, one every 10 ms, a 100 ms keepalive.
 fn toolThenProse(call: []const u8, out: []u8) ![]const u8 {
     var text: TestText = .{};

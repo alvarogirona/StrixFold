@@ -27,7 +27,7 @@ pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: 
 pub const SharedFfn = struct { w1: Linear, w3: Linear, w2: Linear, edit: ?Edit = null };
 
 /// edit.zig's edit of one projection's output rows, on the device: r and g fp32 [D] (dense.zig's edit).
-pub const Edit = struct { r: u64, g: u64, alpha: f32 };
+pub const Edit = struct { r: u64, g: u64, alpha: f32, rank: u32 };
 
 /// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
 /// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
@@ -176,6 +176,7 @@ const Loader = struct {
     src: Source,
     w: *Weights,
     edits: ?*const edit_mod.File = null, // the blocks' edits (load's `edits`)
+    dual: bool = false,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -200,7 +201,7 @@ const Loader = struct {
         var nb: [96]u8 = undefined;
         const r = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.r", .{ i, @tagName(which) }), v.r);
         const g = try L.upload(try std.fmt.bufPrint(&nb, "layers.{d}.{s}.edit.g", .{ i, @tagName(which) }), v.g);
-        return .{ .r = r, .g = g, .alpha = v.alpha };
+        return .{ .r = r, .g = g, .alpha = v.alpha, .rank = v.rank };
     }
 
     fn upload(L: *Loader, name: []const u8, bytes: []const u8) !u64 {
@@ -526,9 +527,9 @@ const Loader = struct {
             lay.wo_b.plan_n = @intCast(c.hidden);
         }
         if (c.kv_sources.has(i)) {
-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
+            lay.comp_wkv = try L.dense(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
+            if (c.ratios[i] > 1) lay.comp_wgate = try L.dense(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
         }
         if (c.index_sources.has(i)) {
             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);
@@ -560,7 +561,12 @@ const Loader = struct {
         const w2_edit = if (i < c.layers) try L.edit(i, .shared_w2, c.hidden) else null;
         if (w2_edit != null and dense_w2) return error.EditOfDenseProjection;
         const shared_alone = dense_w2 or w2_edit != null;
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone);
+        // Dual serving keeps the shared expert as the final table entry for stock
+        // launches. Edited launches use only the routed prefix plus strip-layout
+        // copies of the shared linears; the much larger routed weights are shared.
+        const both = L.dual and w2_edit != null;
+        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden, shared_alone and !both);
+        if (both) lay.experts.count -= 1;
         if (shared_alone) {
             var pb: [256]u8 = undefined;
             lay.shared = .{
@@ -598,9 +604,28 @@ const Loader = struct {
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order); `edits`: edit.zig's file.
 pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File) !Weights {
+    return loadVariants(gpa, d, src, c, s, dspark, edits, false);
+}
+
+/// Non-owning base view of a dual load. Only the original Weights owns GPU buffers.
+pub fn baseView(a: std.mem.Allocator, edited: *const Weights) !Weights {
+    var base = edited.*;
+    base.layers = try a.dupe(Layer, edited.layers);
+    for (base.layers) |*lay| {
+        lay.wo_b_edit = null;
+        if (lay.shared) |sh| if (sh.edit != null) {
+            std.debug.assert(lay.experts.shared_down[0] != 0);
+            lay.experts.count += 1;
+            lay.shared = null;
+        };
+    }
+    return base;
+}
+
+pub fn loadVariants(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, edits: ?*const edit_mod.File, dual: bool) !Weights {
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .edits = edits, .dual = dual };
     defer L.deinit();
     w.embed = try L.plain("embed.weight", null);
     w.norm = try L.plain("norm.weight", null);
@@ -626,8 +651,8 @@ pub fn load(gpa: std.mem.Allocator, d: *const gpu.Driver, src: Source, c: Config
             .main_proj = try L.linear("mtp.0.main_proj", null, null),
             .main_norm = try L.plain("mtp.0.main_norm.weight", null),
             .norm = try L.plain(try std.fmt.bufPrint(&tb, "{s}.norm.weight", .{last}), null),
-            .markov_embed = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.embed.weight", .{last}), null),
-            .markov_head = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), null),
+            .markov_embed = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.markov_w1.weight", .{last}), null),
+            .markov_head = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.markov_w2.weight", .{last}), null),
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
         };
     }

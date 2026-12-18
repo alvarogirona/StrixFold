@@ -148,6 +148,7 @@ pub const Engine = struct {
     exact: *const exact.Exact,
     c: *const Config,
     w: *const weights.Weights,
+    base_view: bool = false,
     world: usize,
     plain: Rope,
     compressed: Rope,
@@ -390,7 +391,9 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
+        var ex = l0.experts;
+        // A dual view may also launch the final shared entry in a fused pass.
+        if (l0.shared != null and ex.shared_down[0] != 0) ex.count += 1;
         const sl = e.slots();
         var ch: Chunk = undefined;
         ch.index_ref = 0;
@@ -743,6 +746,11 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
 /// TF_EXL3_PDL and TF_EXL3_L2_DISCARD).
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
+    return groupedZ(e, ch, ch.gz, m, ls, xs, ldxs, outs, ldos, types);
+}
+
+/// grouped with the split-K partials in `gz` (a second stream's own: round.zig's attention side stream).
+pub fn groupedZ(e: *const Engine, ch: *const Chunk, gz: u64, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
     var calls: [8]exl3_linear.Call = undefined;
     var nc: usize = 0;
@@ -759,7 +767,7 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     }
     if (nc == 0) return;
     try exl3_linear.rotMany(e.lin, e.s, calls[0..nc], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..nc], m, ch.gz, true, true);
+    try exl3_linear.glinear(e.lin, e.s, calls[0..nc], m, gz, true, true);
 }
 
 /// A dense projection's m decode rows (1..128, dense.zig's GEMV) into out at its dtype: fp32 as the GEMV writes them,
@@ -1487,6 +1495,17 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
+pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    try moeRouting(e, ch, li);
+    const lay = e.w.layers[li];
+    if (two2d(e)) |t| {
+        if (lay.shared != null) return error.NotPortedYet;
+        return t.experts(e, ch, lay);
+    }
+    try routedPrompt(e, ch, li, ch.n, ch.moeOut(e));
+    try addShared(e, ch, li);
+}
+
 fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1513,17 +1532,11 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     try routeSpans(e, ch, lay, shared_id, sl, kc);
 }
 
-pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+fn routedPrompt(e: *const Engine, ch: *Chunk, li: usize, n: usize, out: u64) !void {
     const lay = e.w.layers[li];
     const c = e.c;
-    const n = ch.n;
     const d = c.hidden;
     const sl = e.slots();
-    try moeRouting(e, ch, li);
-    if (two2d(e)) |t| {
-        if (lay.shared != null) return error.NotPortedYet; // (a dense shared expert on the 2D split)
-        return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
-    }
     var pick = ch.pick;
     var wts = ch.wts;
     var xsd = ch.xsd;
@@ -1538,14 +1551,37 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
     if (n < exl3_experts.exact_rows) {
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit);
     } else {
-        if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit)) {
-            try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, ch.moeOut(e), n, c.swiglu_limit);
+        if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit)) {
+            try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
         }
         if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
     }
-    if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+fn addShared(e: *const Engine, ch: *Chunk, li: usize) !void {
+    if (e.w.layers[li].shared) |sh| try sharedExpert(e, ch, sh, ch.x, ch.n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
+}
+
+/// Pack only the row-independent routed experts. Preserve the two gate and shared
+/// projection shapes (in particular the 128-row grouped/GEMM boundary).
+pub fn moePair(e: *const Engine, pair: [2]*Chunk, li: usize) !void {
+    const a, const b = pair;
+    const n = a.n + b.n;
+    if (n > a.cap or @min(a.n, b.n) < exl3_experts.exact_rows or two2d(e) != null)
+        return error.BadPackedRows;
+    for (pair) |ch| try moeRouting(e, ch, li);
+    const d = e.c.hidden;
+    const sl = e.slots();
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.x + a.n * d * 2, b.x, b.n * d * 2);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.pick + a.n * sl * 4, b.pick, b.n * sl * 4);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.wts + a.n * sl * 4, b.wts, b.n * sl * 4);
+    // pm is separate from the in-place HIP rank blocks in gm.
+    try routedPrompt(e, a, li, n, a.pm);
+    try gpu.copyD2DAsync(e.d, e.s.handle, a.moeOut(e), a.pm, a.n * d * 4);
+    try gpu.copyD2DAsync(e.d, e.s.handle, b.moeOut(e), a.pm + a.n * d * 4, b.n * d * 4);
+    for (pair) |ch| try addShared(e, ch, li);
 }
 
 /// The unchanged full-chunk routing/GU/down path, exposing only the final independent-row combine.
@@ -1961,7 +1997,7 @@ fn engramPeer(e: *const Engine, li: usize) ?weights.Linear {
 /// engramHalves' rows exchange (model.zig, TF_DS_ENGRAM_ROWS): each rank keeps the peer's projection of its own column
 /// half, gathered once here: the peer's strips of these columns, their svh and the peer's suh (and k, n, k2, plan_n), so
 /// a half's phase 0 moves its n x K bf16 rows instead of n x en / 2 fp32 projections. Both ranks reach the same choice:
-/// a layer whose linears differ in K or K2, has a dense copy or whose rows and projection do not fit phase 0's space
+/// a layer whose linears differ in K, K2 or storage, or whose rows and projection do not fit phase 0's space
 /// keeps the projections exchange.
 pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
     const r: usize = e.comm.rank;
@@ -1970,8 +2006,11 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
-        const st = exl3_linear.strides(ew);
-        const wb = std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);
+        const weight_bytes = if (ew.dense != 0)
+            @as(usize, mine.n) * ew.k * 2
+        else
+            (mine.n / 128) * @as(usize, @intCast(exl3_linear.strides(ew)[1])) * 4;
+        const wb = std.mem.alignForward(usize, weight_bytes, 256);
         const vb = std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
         const ub = std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
         // the headers first: k, n, k2, plan_n, dense, the block's bytes
@@ -1986,14 +2025,34 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         var hs: [2]Hdr = undefined;
         try gpu.copyD2H(e.d, std.mem.asBytes(&hs), hbuf);
         const ph = hs[1 - r];
-        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != 0 or hdr.dense != 0) continue;
+        if (ph.k != hdr.k or ph.k2 != hdr.k2 or ph.n != hdr.n or ph.bytes != hdr.bytes or ph.dense != hdr.dense) continue;
         // a row's rows (world x K bf16) and peer projection (en / 2 fp32) within phase 0's en fp32, the alignment's 256
         // bytes spare
         if (2 * @as(usize, ew.k) * 2 + @as(usize, ew.n) / 2 * 4 + 256 > @as(usize, ew.n) * 4) continue;
+        if (ew.dense != 0) {
+            // Transfer just the peer's contiguous BF16 half once. Keep each gather
+            // within a proxy slot instead of allocating two full projection buffers.
+            if (weight_bytes % 4 != 0 or ew.n % 2 != 0) continue;
+            var other = mine;
+            other.dense = try a.take(weight_bytes);
+            const chunk = 4 * 1024 * 1024;
+            const stage = try a.take(2 * chunk);
+            var off: usize = 0;
+            while (off < weight_bytes) : (off += chunk) {
+                const len = @min(chunk, weight_bytes - off);
+                const src = stage + r * len;
+                try gpu.copyD2DAsync(e.d, e.s.handle, src, mine.dense + off, len);
+                try e.comm.allGather(.at(.prompt_engram, li), src, stage, len / 4, .u32, e.s);
+                try gpu.copyD2DAsync(e.d, e.s.handle, other.dense + off, stage + (1 - r) * len, len);
+            }
+            try e.s.synchronize();
+            e.engram_peer[j] = other;
+            continue;
+        }
         const buf = try a.takeComm(2 * bytes);
         const own = buf + r * bytes;
         try gpu.copyD2DAsync(e.d, e.s.handle, own, hbuf + r * hb, hb);
-        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4);
+        try gpu.copyD2DAsync(e.d, e.s.handle, own + hb, mine.words, weight_bytes);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb, mine.svh, @as(usize, mine.n) * 2);
         try gpu.copyD2DAsync(e.d, e.s.handle, own + hb + wb + vb, ew.suh, @as(usize, ew.k) * 2);
         try e.comm.allGather(.at(.prompt_engram, li), own, buf, bytes / 4, .u32, e.s);

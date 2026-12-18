@@ -45,6 +45,28 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add2_bf16(const flo
         output[i] = __float2bfloat16(g0[i] + g1[i]);
 }
 
+// out = a + b, one fp32 add each (the shared expert's overlap buffer; out may alias a). Vectorized 4-wide when aligned.
+extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_add_f32(const float* a, const float* b, float* output,
+                                                                     uint64_t count) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)output) & 15) == 0) {
+        const uint64_t n4 = count >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(a);
+        const float4* b4 = reinterpret_cast<const float4*>(b);
+        float4* o4 = reinterpret_cast<float4*>(output);
+        for (uint64_t i = tid; i < n4; i += step) {
+            const float4 x = a4[i], y = b4[i];
+            o4[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+        }
+        for (uint64_t i = (n4 << 2) + tid; i < count; i += step)
+            output[i] = a[i] + b[i];
+    } else {
+        for (uint64_t i = tid; i < count; i += step)
+            output[i] = a[i] + b[i];
+    }
+}
+
 // t[idx] = rows of whole rows (index_put_ with distinct indices: the window ring's and the positional store's slots):
 // dst row idx[r] = src row r, `bytes` bytes a row (16-byte words when the rows are aligned so), a row a block.
 extern "C" __global__ void __launch_bounds__(256) tf_ds_glue_scatter_rows(const uint8_t* src, int64_t src_ld, const int64_t* idx,
@@ -149,6 +171,96 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_rows(const 
         }
     }
     if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (uint32_t)bi;
+}
+
+// TF_DS_HEAD_ARGMAX: a rank's own vocabulary half's argmax, the (value, id) tf_ds_glue_head_merge merges into
+// argmax_rows' answer over the concatenated [rank 0 half | rank 1 half] row. The scan and both reductions are
+// argmax_rows' (the first largest, a NaN never larger, -0.0 == +0.0, ties to the lower index); a half with no non-NaN
+// value reports (-inf, 0x7fffffff), which the merge can never prefer. `first`: this half holds vocabulary index 0 (rank
+// 0), where argmax_rows answers 0 whenever row[0] is NaN regardless of the rest of the row: such a row is reported as
+// a NaN value with id 0, and the merge takes that as the row's token.
+struct tf_ds_glue_head_pair {
+    float v;
+    uint32_t id;
+};
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_glue_argmax_half(const float* logits, uint64_t ld, int32_t n,
+                                                                          int32_t first, tf_ds_glue_head_pair* out) {
+    const float* row = logits + (uint64_t)blockIdx.x * ld;
+    const float ninf = -__int_as_float(0x7f800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v == v && (v > bv || (v == bv && i < bi))) {
+            bv = v;
+            bi = i;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    const int nw = (blockDim.x + 31) >> 5;
+    bv = lane < nw ? sv[lane] : ninf;
+    bi = lane < nw ? si[lane] : 0x7fffffff;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        if (first && row[0] != row[0]) {
+            out[blockIdx.x].v = row[0];
+            out[blockIdx.x].id = 0u;
+        } else {
+            out[blockIdx.x].v = bv;
+            out[blockIdx.x].id = (uint32_t)bi;
+        }
+    }
+}
+
+// TF_DS_HEAD_ARGMAX's merge: pairs [world, rows] (rank order, each rank's rows) of a rank's half's (value, local id),
+// into the row's global token. The larger value wins, the lower global id on a tie, a NaN never wins; a rank 0 value
+// that is NaN is argmax_rows' row[0]-is-NaN row and answers 0. Ids are compared globally (rank k's is k * half + its
+// local id), so a tie across the halves goes to rank 0 exactly as over [rank 0 half | rank 1 half].
+extern "C" __global__ void __launch_bounds__(32) tf_ds_glue_head_merge(const tf_ds_glue_head_pair* pairs, uint32_t rows,
+                                                                       uint32_t world, uint32_t half, uint32_t* out) {
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float v0 = pairs[r].v;
+    if (v0 != v0) {
+        out[r] = 0u;
+        return;
+    }
+    float bv = v0;
+    uint32_t bi = pairs[r].id;
+    for (uint32_t k = 1; k < world; k++) {
+        const tf_ds_glue_head_pair p = pairs[(uint64_t)k * rows + r];
+        const uint32_t id = k * half + p.id;
+        if (p.v > bv || (p.v == bv && id < bi)) {
+            bv = p.v;
+            bi = id;
+        }
+    }
+    out[r] = bi;
 }
 
 // A profile's GPU clock (ns) when the stream reaches it, appended with its tag: buf[0] the count (reset first when

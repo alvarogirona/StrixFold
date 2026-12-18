@@ -438,6 +438,63 @@ tower on rank 0. Everything above about `text` still holds: a text rank opens, l
   a 1920x1080 picture encodes in about 2.9 s on gfx1151 (measured with the tower on the engine thread).
   PNG decodes in Zig; other formats need Python 3 with Pillow (the runtime image's `rocm10.0-vision` tag).
 
+### Long prompt prefill and retry
+
+The DeepSeek lane backend offers a resumable state to the prompt cache at
+every absolute 32,768-token boundary before the final replay window. This
+includes the window rings on both ranks, in addition to the streamed KV
+blocks. The history, final block and fine tail saves still apply. A retry
+uses the longest available matching prefix, including the model variant
+and image digests. Cross-restart reuse needs the disk cache on both ranks.
+Saves remain asynchronous and subject to cache space, queue and minimum
+length limits; a retry may use an earlier checkpoint.
+
+On HIP, `TF_FILL_ROTATE=1` (default) with a nonzero `TF_FILL_SLICE_MS`
+lets two unfinished prompts alternate at these boundaries if both fit
+the lane and KV budgets. Each keeps its own slot; neither joins decode
+until its prompt finishes. Further prompts wait for a turn to open.
+Short text cut-ins and existing decode rounds still run between slices.
+Set `TF_FILL_ROTATE=0` for the previous single-pass scheduling policy.
+Rotation improves fairness, not the total work or a client's time limit.
+
+Use `TF_DS_FILL_IMAGES=1` to slice image prompts too. Admission waits for
+the encoder. Rank 0 retains the actual BF16 rows for each long image pass
+that can rotate (up to 320 MiB per pass at 32,768 image tokens and width
+5,120). It resends those rows when resuming the slot, so a second image
+request can overwrite the shared device buffer without re-encoding the
+first request. The original image positions and cache keys stay intact,
+including when a boundary falls inside an image.
+
+### Cached follow-ups and image reuse
+
+On the HIP head, `TF_FILL_CACHED_CUT_IN` defaults to 4096 fresh tokens.
+With slicing and `TF_FILL_CUT_IN` enabled, a verified resident prefix can
+qualify a larger follow-up between slices even during two long prefills.
+Cold text retains the ordinary limit. Set the cached option to 0 for
+the previous text-only policy. A cut-in runs whole, so increasing the
+limit can increase gaps for decoding clients. Images must all end within
+the restored prefix: a new picture still needs regular admission.
+
+For pictures outside the restored KV, the HIP head checks its RAM cache
+(`TF_DS_IMAGE_ROWS_CACHE_MIB`, e.g. 256) then optional local disk before
+running the tower. To enable disk reuse across model unloads:
+
+- Set `TF_DS_IMAGE_ROWS_DIR` to an existing private writable directory on
+  persistent storage, dedicated to one encoder process. Use mode 0700.
+- Set `TF_DS_IMAGE_ROWS_ID` to a 64-hex digest covering the tower weights,
+  projection, preprocessing version, executable and kernel kit. Regenerate
+  it whenever these change. The operator provides this identity; the
+  runtime does not rehash model weights. Unset the directory to disable.
+
+Each of 128 slots holds up to 10 MiB plus a 64-byte header (about 1.25 GiB
+total plus one temporary file). Collisions replace entries. The key covers
+identity, prepared image digest and row count. A failed read or checksum
+causes a normal encode. Writes are best effort on the encoder thread.
+Treat embeddings as sensitive: they are shared across requests, unencrypted
+and persist until overwritten or the dedicated directory is cleared.
+Use separate directories across trust boundaries. Encoder logs count RAM
+and disk hits together as cached; skipped pictures were covered by KV.
+
 ## 9. Build
 
 ### 9.1 Steps (`zig/build/hip_dsv41.zig`, wired from build.zig's `.linux` branch next to the CUDA targets)

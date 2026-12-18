@@ -46,6 +46,7 @@ pub const grammar = lanes.grammar;
 
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
+    edited: bool = false,
     prompt: []const u32,
     /// The prompt's images in order, each span inside the prompt (its positions hold the image token).
     images: []const Image = &.{},
@@ -115,6 +116,7 @@ pub const Effort = struct { name: []const u8, value: i64 };
 
 /// What the engine serves, fixed once it has loaded.
 pub const Info = struct {
+    edit_model: ?[]const u8 = null,
     name: []const u8 = "lanes",
     lanes: u32 = 1,
     /// Prompt plus reply tokens one request may use (0: no limit).
@@ -135,6 +137,10 @@ pub const Info = struct {
     fill_slice_ns: u64 = 0,
     /// A prompt with at most this many tokens to read, no images, reads whole between a paused pass's slices (0: none).
     fill_cut_in: u32 = 0,
+    /// Decode rounds the other streams run between two slices of a paused pass (1: a round a slice, as before).
+    fill_rounds: u32 = 1,
+    fill_rounds_stream: u32 = 2, // fill_rounds_auto's rounds a decoding stream (1..8)
+    fill_rounds_auto: bool = false, // rounds a decoding stream between two slices (fill_rounds_stream, to 8)
     /// While streams decode, an off-thread tower (Encode.hold/slice/release) runs this long between rounds (0: free).
     tower_slice_ns: u64 = 0,
     /// A line the server prints once at startup (the engine's memory plan); empty: none.

@@ -21,6 +21,8 @@
 //!   TF_DS_GRAPHS=1                              the rounds' stretches as CUDA graphs
 //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
+//!   TF_DS_ATTN_SIDE=0                           HIP: no attention side stream (on by default: a compressed layer's
+//!                                               kv source work beside q's linears; the same bytes)
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
 //! The kernel set (TENSORFOLD_CUDA_KERNELS) is the recorded Triton set (aot_pack.py). The pool holds TF_DS_POOL
@@ -86,6 +88,7 @@ pub const Loaded = struct {
     snaps: ?Snaps = null,
     /// The prompt pass resumes and keeps prompts with images (lanes.zig keys their states by each picture's digest).
     cache_images: bool = false,
+    edit_model: ?[]const u8 = null,
     /// Images in requests (the server renders their placeholders; the tower runs on this rank).
     vision: ?lanes.stream.Vision = null,
     /// Structured output and required calls (the tokenizer's vocabulary read at open).
@@ -204,6 +207,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
         .graphs = if (getenv("TF_DS_GRAPHS")) |v| !std.mem.eql(u8, v, "0") else false,
         .side = if (getenv("TF_DS_HC_SIDE")) |v| !std.mem.eql(u8, v, "0") else false,
         .prefetch = if (getenv("TF_DS_L2_PREFETCH")) |v| !std.mem.eql(u8, v, "0") else false,
+        .attn_side = gpu.backend == .hip and if (getenv("TF_DS_ATTN_SIDE")) |v| !std.mem.eql(u8, v, "0") else true,
         .engram_aio = if (getenv("TF_DS_ENGRAM_AIO")) |v| !std.mem.eql(u8, v, "0") else false,
         .pool = poolOf(o.context) catch |err| return if (err == error.PoolNeedsHip) err else error.BadPool,
         .context = o.context,
@@ -247,15 +251,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.encoder = null;
     if (gpu.features.vision and gpu.backend == .hip) if (st.vision) |v| {
         const enc = try gpa.create(encoder_mod.Encoder);
+        errdefer gpa.destroy(enc);
         enc.* = .init(gpa, io, v.encoderTower(), st.m.image_rows);
         enc.options = .{
             .rows_cache_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_CACHE_MIB")) catch return error.BadImageRowsCache,
             .rows_budget_bytes = mibBytes(getenv("TF_DS_IMAGE_ROWS_BUDGET_MIB")) catch return error.BadImageRowsBudget,
         };
-        enc.start() catch |err| {
-            gpa.destroy(enc);
-            return err;
-        };
+        if (getenv("TF_DS_IMAGE_ROWS_DIR")) |cache_dir| {
+            const id = getenv("TF_DS_IMAGE_ROWS_ID") orelse return error.BadImageCacheIdentity;
+            var identity: [32]u8 = undefined;
+            if (cache_dir.len == 0 or id.len != 64) return error.BadImageCacheIdentity;
+            _ = std.fmt.hexToBytes(&identity, id) catch return error.BadImageCacheIdentity;
+            enc.options.disk = .{ .dir = cache_dir, .identity = identity };
+        }
+        try enc.start();
         st.encoder = enc;
     };
     errdefer if (st.encoder) |enc| stopEncoder(gpa, enc);
@@ -268,7 +277,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     // the pool is the model's (preallocated): a stream takes no device memory of its own
     const L = lanes_mod.Lanes;
     const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .tail = @intCast(st.m.cfg.window) };
-    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
+    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .edit_model = st.m.edit_model, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
 }
 
 /// TF_DS_FILL_IMAGES: unset, empty or "0" off, "1" on.

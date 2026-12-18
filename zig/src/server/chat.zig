@@ -24,6 +24,7 @@ pub const Prompt = union(enum) { text: []const u8, ids: []const u32 };
 
 /// What a route hands the reply: Python's chat() arguments.
 pub const Input = struct {
+    edited: bool = false,
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
     prompt: ?Prompt = null,
@@ -43,6 +44,7 @@ pub const Input = struct {
 pub const Sink = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!void,
+    single_call: bool = false,
     /// Keeps an idle stream alive (an SSE comment), when Config.sse_keepalive_ms says so; null: never.
     keep: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
     /// The sink's writes to the client so far: a call that wrote nothing leaves the keepalive's clock (null: each).
@@ -53,7 +55,7 @@ pub const Reply = struct {
     content: []const u8,
     stop_sequence: ?[]const u8,
     reasoning: ?[]const u8,
-    /// the DeepSeek-V4.1 dialect: the calls the reply's block holds (reply_dsv41), not yet sent; other dialects parse
+    /// the DeepSeek-V4.1 dialect: the calls the reply's block holds (reply_dsv41); other dialects parse
     /// theirs from the content (openai.attachCalls)
     calls: ?[]Value = null,
     tool_calls_streamed: bool,
@@ -217,6 +219,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
     var request: api.Request = .{
+        .edited = input.edited,
         .prompt = rendered.ids,
         .images = rendered.images,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
@@ -368,6 +371,8 @@ const Generation = struct {
     max_tokens: u32,
     tools: []const Value,
     calls: ?tool_stream.Streamer = null,
+    ds_calls: reply_dsv41.Stream = .{},
+    ds_at: ?usize = null,
     collected: std.ArrayList(u32) = .empty,
     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
     visible: reply_text.Incremental = .{},
@@ -436,10 +441,18 @@ const Generation = struct {
         const text = g.stops.visible(all, true);
         if (g.visible.pending()) return; // a character still split across tokens
         if (g.srv.dialect == .deepseek_v41) {
-            // the official reading's prefix: reasoning and content, the calls only when the reply ends (finish)
-            const v = reply_dsv41.shown(text, g.thinking);
-            try g.showUpTo(sink, &g.streamed_reasoning, v.reasoning, "reasoning_content");
-            return g.showUpTo(sink, &g.streamed, v.content, null);
+            if (g.ds_at == null) {
+                const v = reply_dsv41.shown(text, g.thinking);
+                try g.showUpTo(sink, &g.streamed_reasoning, v.reasoning, "reasoning_content");
+                try g.showUpTo(sink, &g.streamed, v.content, null);
+                g.ds_at = v.calls_at;
+            }
+            const at = g.ds_at orelse return;
+            if (g.tools.len == 0 or text.len < at) return;
+            var out: std.ArrayList(Value) = .empty;
+            try g.ds_calls.feed(g.a, text[at..], sink.single_call, &out);
+            for (out.items) |d| try g.emit(sink, d);
+            return;
         }
         var answer = text;
         if (g.thinking) {
@@ -575,11 +588,20 @@ const Generation = struct {
             const p = try reply_dsv41.parse(a, text, g.thinking);
             content = p.content;
             reasoning = if (p.reasoning.len > 0) p.reasoning else null;
-            calls = try reply_dsv41.openai(a, p.calls);
             if (g.sink) |sink| {
+                if (g.ds_calls.sent.items.len > 0) {
+                    // A client cannot retract a published delta. Never turn a
+                    // partial/malformed call into both a tool and raw prose.
+                    const selected = if (sink.single_call and p.calls.len > 1) p.calls[0..1] else p.calls;
+                    var out: std.ArrayList(Value) = .empty;
+                    if (!try g.ds_calls.finish(a, selected, &out))
+                        return cx.other("incomplete or invalid streamed DeepSeek tool call");
+                    for (out.items) |d| try g.emit(sink, d);
+                }
                 try g.showUpTo(sink, &g.streamed_reasoning, p.reasoning, "reasoning_content");
                 try g.showUpTo(sink, &g.streamed, p.content, null);
             }
+            calls = try reply_dsv41.openai(a, p.calls, &g.ds_calls);
         } else if (g.thinking) {
             const split = try reply_text.splitThinking(a, text, true, g.srv.markers);
             const r = reply_text.pyStrip(split.reasoning);
@@ -613,6 +635,7 @@ const Generation = struct {
         try runtime.put(a, "reasoning_effort", if (!thinking) .{ .string = "none" } else if (effort) |e| .{ .string = e } else .null);
         try runtime.put(a, "engine", .{ .string = g.srv.info.name });
         try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
+        try runtime.put(a, "decode_seconds", .{ .float = decode_s });
         try runtime.put(a, "seconds", .{ .float = @max(0, total) });
         try runtime.put(a, "prefill_seconds", if (m.stats.prefill_seconds) |p| .{ .float = p } else .null);
         const widths = try a.alloc(Value, m.widths.len);
@@ -656,7 +679,7 @@ const Generation = struct {
             .stop_sequence = g.stops.matched(raw),
             .reasoning = reasoning,
             .calls = calls,
-            .tool_calls_streamed = g.calls != null and g.calls.?.streamed,
+            .tool_calls_streamed = g.ds_calls.sent.items.len != 0 or (g.calls != null and g.calls.?.streamed),
             .finish_reason = reason,
             .prompt_tokens = prompt_len,
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),

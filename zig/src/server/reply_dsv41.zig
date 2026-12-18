@@ -13,6 +13,7 @@ const std = @import("std");
 const json = @import("json.zig");
 const ids = @import("ids.zig");
 const reply_text = @import("reply_text.zig");
+const deltas = @import("tool_streaming.zig");
 const Value = json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -124,8 +125,7 @@ fn toolName(s: []const u8) ?[]const u8 {
     return null;
 }
 
-/// ^ name="(.*?)" string="(true|false)">(.*?)<$ (DOTALL; $ also before a final newline).
-fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const u8 } {
+fn paramHeader(s: []const u8) ?struct { name: []const u8, string: bool, rest: []const u8 } {
     if (!std.mem.startsWith(u8, s, " name=\"")) return null;
     const r = s[7..];
     const t = std.mem.indexOf(u8, r, "\" string=\"true\">");
@@ -133,13 +133,22 @@ fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const
     const is_true = t != null and (f == null or t.? < f.?);
     const at = (if (is_true) t else f) orelse return null;
     const rest = r[at + (if (is_true) "\" string=\"true\">".len else "\" string=\"false\">".len) ..];
-    const value = if (std.mem.endsWith(u8, rest, "<")) rest[0 .. rest.len - 1] else if (std.mem.endsWith(u8, rest, "<\n")) rest[0 .. rest.len - 2] else return null;
-    return .{ .name = r[0..at], .string = is_true, .value = value };
+    return .{ .name = r[0..at], .string = is_true, .rest = rest };
 }
+
+/// ^ name="(.*?)" string="(true|false)">(.*?)<$ (DOTALL; $ also before a final newline).
+fn param(s: []const u8) ?struct { name: []const u8, string: bool, value: []const u8 } {
+    const header = paramHeader(s) orelse return null;
+    const rest = header.rest;
+    const value = if (std.mem.endsWith(u8, rest, "<")) rest[0 .. rest.len - 1] else if (std.mem.endsWith(u8, rest, "<\n")) rest[0 .. rest.len - 2] else return null;
+    return .{ .name = header.name, .string = header.string, .value = value };
+}
+
+const Shown = struct { reasoning: []const u8, content: []const u8, calls_at: ?usize = null };
 
 /// What a streamed reply may show of `text` so far: the reasoning and content no later text changes (an end that
 /// could still begin </think> or the calls block held back).
-pub fn shown(text: []const u8, thinking: bool) struct { reasoning: []const u8, content: []const u8 } {
+pub fn shown(text: []const u8, thinking: bool) Shown {
     var at: usize = 0;
     var reasoning: []const u8 = "";
     if (thinking) {
@@ -149,25 +158,133 @@ pub fn shown(text: []const u8, thinking: bool) struct { reasoning: []const u8, c
             return .{ .reasoning = text[0 .. text.len - held], .content = "" };
         }
         reasoning = r.content;
-        if (r.stop.? == 1) return .{ .reasoning = reasoning, .content = "" };
+        if (r.stop.? == 1) return .{ .reasoning = reasoning, .content = "", .calls_at = r.next };
         at = r.next;
     }
     const rest = text[at..];
-    const c = readUntil(rest, 0, &.{calls_start});
-    if (c.stop != null) return .{ .reasoning = reasoning, .content = c.content };
+    // Stream.feed indexes the entire decoded reply, including any closed reasoning block.
+    const c = readUntil(text, at, &.{calls_start});
+    if (c.stop != null) return .{ .reasoning = reasoning, .content = c.content, .calls_at = c.next };
     return .{ .reasoning = reasoning, .content = rest[0 .. rest.len - reply_text.partialTag(rest, calls_start)] };
 }
 
-/// The calls as OpenAI tool calls, each with a fresh id.
-pub fn openai(a: Allocator, calls: []const Call) Allocator.Error!?[]Value {
+/// Offset into the append-only text after calls_start. Never retain slices of
+/// the decoder buffer across rounds: it can move as a file argument grows.
+pub const Stream = struct {
+    const Prefix = struct { id: []const u8, name: []const u8, args: std.ArrayList(u8) = .empty };
+    sent: std.ArrayList(Prefix) = .empty,
+    pos: usize = 0,
+    phase: enum { block, invoke, parameter, value, separator, done } = .block,
+    string: bool = false,
+    first: bool = true,
+
+    fn begin(s: *Stream, a: Allocator, name: []const u8, out: *std.ArrayList(Value)) !void {
+        const id = try ids.make(a, "call_", 24);
+        const saved = try a.dupe(u8, name);
+        try out.append(a, try deltas.header(a, s.sent.items.len, id, "function", saved));
+        try s.sent.append(a, .{ .id = id, .name = saved });
+        s.first = true;
+    }
+
+    fn more(s: *Stream, a: Allocator, bytes: []const u8, out: *std.ArrayList(Value)) !void {
+        if (bytes.len == 0) return;
+        const index = s.sent.items.len - 1;
+        try s.sent.items[index].args.appendSlice(a, bytes);
+        try out.append(a, try deltas.arguments(a, index, bytes));
+    }
+
+    pub fn feed(s: *Stream, a: Allocator, block_text: []const u8, single: bool, out: *std.ArrayList(Value)) Allocator.Error!void {
+        while (s.pos < block_text.len) {
+            const rest = block_text[s.pos..];
+            switch (s.phase) {
+                .block, .separator => {
+                    const start = s.phase == .block;
+                    if (start and single and s.sent.items.len != 0) return;
+                    const r = if (start) readUntil(rest, 0, &.{ invoke_start, calls_end }) else readUntil(rest, 0, &.{ param_start, invoke_end });
+                    if (r.stop == null) return;
+                    if (!std.mem.eql(u8, r.content, ">\n")) {
+                        s.phase = .done;
+                        return;
+                    }
+                    s.pos += r.next;
+                    if (start) {
+                        if (r.stop.? == 1) s.phase = .done else s.phase = .invoke;
+                    } else if (r.stop.? == 0) {
+                        s.phase = .parameter;
+                    } else {
+                        try s.more(a, "}", out);
+                        s.phase = .block;
+                    }
+                },
+                .invoke => {
+                    const n = readUntil(rest, 0, &.{ param_start, invoke_end });
+                    if (n.stop == null) return;
+                    const name = toolName(n.content) orelse {
+                        s.phase = .done;
+                        return;
+                    };
+                    try s.begin(a, name, out);
+                    s.pos += n.next;
+                    if (n.stop.? == 1) {
+                        try s.more(a, "{}", out);
+                        s.phase = .block;
+                    } else s.phase = .parameter;
+                },
+                .parameter => {
+                    const h = paramHeader(rest) orelse return;
+                    const key = try json.quote(a, h.name, .{ .ascii = false });
+                    try s.more(a, try std.mem.concat(a, u8, &.{ if (s.first) "{" else ", ", key, if (h.string) ": \"" else ": " }), out);
+                    s.first = false;
+                    s.string = h.string;
+                    s.pos += rest.len - h.rest.len;
+                    s.phase = .value;
+                },
+                .value => {
+                    // The encoder also accepts a newline between '<' and the
+                    // closing slash. Keep a split closer out of the JSON.
+                    const r = readUntil(rest, 0, &.{ "<" ++ param_end, "<\n" ++ param_end });
+                    const hold = if (r.stop != null) 0 else @max(reply_text.partialTag(rest, "<" ++ param_end), reply_text.partialTag(rest, "<\n" ++ param_end));
+                    const part = r.content[0 .. r.content.len - hold];
+                    if (s.string and part.len != 0) {
+                        const q = try json.quote(a, part, .{ .ascii = false });
+                        try s.more(a, q[1 .. q.len - 1], out);
+                    } else try s.more(a, part, out);
+                    s.pos += r.next - hold;
+                    if (r.stop == null) return;
+                    if (s.string) try s.more(a, "\"", out);
+                    s.phase = .separator;
+                },
+                .done => return,
+            }
+        }
+    }
+
+    /// Only commit calls that agree with the official whole-reply parser.
+    /// Stop filtering or a pending tokenizer suffix can leave a final tail.
+    pub fn finish(s: *Stream, a: Allocator, calls: []const Call, out: *std.ArrayList(Value)) Allocator.Error!bool {
+        if (s.sent.items.len > calls.len) return false;
+        for (s.sent.items, 0..) |p, i| {
+            if (!std.mem.eql(u8, p.name, calls[i].name) or !std.mem.startsWith(u8, calls[i].arguments, p.args.items)) return false;
+        }
+        for (calls, 0..) |call, i| {
+            if (i == s.sent.items.len) try s.begin(a, call.name, out);
+            const tail = call.arguments[s.sent.items[i].args.items.len..];
+            if (tail.len > 0) try out.append(a, try deltas.arguments(a, i, tail));
+        }
+        return true;
+    }
+};
+
+/// The calls as OpenAI tool calls, retaining ids already sent on the wire.
+pub fn openai(a: Allocator, calls: []const Call, stream: *const Stream) Allocator.Error!?[]Value {
     if (calls.len == 0) return null;
     const out = try a.alloc(Value, calls.len);
-    for (calls, out) |c, *slot| {
+    for (calls, out, 0..) |c, *slot, i| {
         const function = try json.newObject(a);
         try function.put(a, "name", .{ .string = c.name });
         try function.put(a, "arguments", .{ .string = c.arguments });
         const call = try json.newObject(a);
-        try call.put(a, "id", .{ .string = try ids.make(a, "call_", 24) });
+        try call.put(a, "id", .{ .string = if (i < stream.sent.items.len) stream.sent.items[i].id else try ids.make(a, "call_", 24) });
         try call.put(a, "type", .{ .string = "function" });
         try call.put(a, "function", .{ .object = function });
         slot.* = .{ .object = call };
@@ -248,9 +365,79 @@ test "a streamed reply shows a prefix of the final reading at every cut" {
         const s = shown(full[0..cut], true);
         try std.testing.expect(std.mem.startsWith(u8, end.reasoning, s.reasoning));
         try std.testing.expect(std.mem.startsWith(u8, end.content, s.content));
+        if (s.calls_at) |pos| try std.testing.expectEqualStrings(calls_start, full[pos - calls_start.len .. pos]);
     }
     // the separator is held back while it could begin the calls block, and shown when it does not
     try std.testing.expectEqualStrings("answer", shown("answer\n\n<", false).content);
     try std.testing.expectEqualStrings("answer\n\nmore", shown("answer\n\nmore", false).content);
     try std.testing.expectEqualStrings("almost", shown("almost</th", true).reasoning);
+}
+
+test "DSML argument fragments at every character boundary match the whole reply" {
+    const body = "plan" ++ calls_start ++ ">\n" ++ invoke_start ++ " name=\"write_file\">\n" ++
+        param_start ++ " name=\"text\" string=\"true\">a\t\"b\"\n\\\u{1f642}</" ++ D ++ " invoke><" ++ param_end ++ ">\n" ++
+        param_start ++ " name=\"opts\" string=\"false\">[1e22, {\"n\": null}]<" ++ param_end ++ ">\n" ++
+        param_start ++ " name=\"empty\" string=\"true\"><" ++ param_end ++ ">\n" ++ invoke_end ++ ">\n" ++
+        invoke_start ++ " name=\"ns::second\">\n\n" ++ invoke_end ++ ">\n" ++ calls_end;
+    for ([_]bool{ false, true }) |single| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parsed = try parse(a, body, true);
+        try std.testing.expectEqual(@as(usize, 2), parsed.calls.len);
+        const calls = if (single) parsed.calls[0..1] else parsed.calls;
+        var s: Stream = .{};
+        var out: std.ArrayList(Value) = .empty;
+        const at = shown(body, true).calls_at.?;
+        var i = at;
+        while (i < body.len) {
+            i += try std.unicode.utf8ByteSequenceLength(body[i]);
+            try s.feed(a, body[at..i], single, &out);
+            if (std.mem.endsWith(u8, body[0..i], "a\t\"b\"")) {
+                try std.testing.expectEqualStrings("{\"text\": \"a\\t\\\"b\\\"", s.sent.items[0].args.items);
+                try std.testing.expect(out.items.len > 3);
+            }
+        }
+        try std.testing.expect(try s.finish(a, calls, &out));
+        const final = (try openai(a, calls, &s)).?;
+        var seen: usize = 0;
+        var args = [_]std.ArrayList(u8){ .empty, .empty };
+        for (out.items) |d| {
+            const call = d.get("tool_calls").?.array[0];
+            const index: usize = @intCast(call.get("index").?.int64().?);
+            const function = call.get("function").?;
+            if (call.strField("id")) |id| {
+                try std.testing.expectEqual(seen, index);
+                try std.testing.expectEqualStrings(final[index].strField("id").?, id);
+                try std.testing.expectEqualStrings(calls[index].name, function.strField("name").?);
+                seen += 1;
+            }
+            try std.testing.expectEqual(seen, index + 1);
+            const piece = function.strField("arguments").?;
+            try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
+            try args[index].appendSlice(a, piece);
+        }
+        try std.testing.expectEqual(calls.len, seen);
+        for (calls, 0..) |call, j| try std.testing.expectEqualStrings(call.arguments, args[j].items);
+    }
+}
+
+test "DSML finalization sends only missing bytes and rejects an invalidated prefix" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(Value) = .empty;
+    var s: Stream = .{};
+    const at = shown(weather, false).calls_at.?;
+    const cut = std.mem.indexOf(u8, weather, "Paris").? + 2;
+    try s.feed(a, weather[at..cut], false, &out);
+    const n = out.items.len;
+    try std.testing.expect(n > 1);
+    const bad = try parse(a, weather ++ " trailing", false);
+    try std.testing.expect(!try s.finish(a, bad.calls, &out));
+    try std.testing.expectEqual(n, out.items.len);
+    const good = try parse(a, weather, false);
+    try std.testing.expect(try s.finish(a, good.calls, &out));
+    try std.testing.expectEqual(n + 1, out.items.len);
+    try std.testing.expectEqualStrings("ris\"}", out.items[n].get("tool_calls").?.array[0].get("function").?.strField("arguments").?);
 }

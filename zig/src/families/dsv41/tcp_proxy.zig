@@ -484,7 +484,6 @@ pub fn envU(name: [:0]const u8, default: u64) !u64 {
 }
 
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *const gpu.Kit, fan: *const Fan, id: *const coll.Identity) anyerror!coll.Coll {
-    _ = io;
     const d = ctx.d;
     const nslot: u32 = @intCast(try envU("TF_COLL_SLOTS", 8));
     if (nslot < 2 or nslot > max_slots) return error.BadSetting;
@@ -507,6 +506,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
+    try host.enableProgress(io, ctx);
     const stage = try StageK.bind(kit, &.{});
     const collect = try CollectK.bind(kit, &.{});
     const caps = try ctx.caps();

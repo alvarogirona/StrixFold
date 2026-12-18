@@ -198,11 +198,25 @@ const Host = struct {
         if (getenv("TF_FILL_SLICE_MS")) |v| served.fill_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         // TF_FILL_CUT_IN=T: between such a pass's slices a waiting prompt of at most T tokens reads whole (0: none)
         if (getenv("TF_FILL_CUT_IN")) |v| served.fill_cut_in = try std.fmt.parseInt(u32, v, 10);
+        // TF_FILL_ROUNDS=N: the other streams decode N rounds between two slices of a prompt pass (1: a round a slice)
+        if (getenv("TF_FILL_ROUNDS")) |v| served.fill_rounds = try std.fmt.parseInt(u32, v, 10);
+        // TF_FILL_ROUNDS_AUTO=1: at least one round a decoding stream between two slices (up to 8)
+        if (getenv("TF_FILL_ROUNDS_AUTO")) |v| served.fill_rounds_auto = !std.mem.eql(u8, v, "0");
+        // TF_FILL_ROUNDS_STREAM=N: with auto, N rounds a decoding stream between two slices (up to 8)
+        if (getenv("TF_FILL_ROUNDS_STREAM")) |v| served.fill_rounds_stream = try std.fmt.parseInt(u32, v, 10);
+        if (served.fill_rounds == 0 or served.fill_rounds > 8 or served.fill_rounds_stream == 0 or served.fill_rounds_stream > 8) return error.BadFillRounds;
         // TF_DS_TOWER_SLICE_MS=N: while streams decode, the tower runs N ms between their rounds (empty, 0: free)
         if (getenv("TF_DS_TOWER_SLICE_MS")) |v| if (v.len > 0) {
             served.tower_slice_ns = std.math.mul(u64, try std.fmt.parseInt(u64, v, 10), std.time.ns_per_ms) catch return error.Overflow;
         };
         h.host = api.LaneHost.init(h.gpa, io, &h.core, served);
+        const rotate = (try envNumber(getenv("TF_FILL_ROTATE"))) orelse 1;
+        if (rotate > 1) return error.BadFillRotation;
+        h.host.rotate_prefill = rotate == 1;
+        h.host.cached_cut_in = (try envNumber(getenv("TF_FILL_CACHED_CUT_IN"))) orelse 4096;
+        if (getenv("TF_DS_CONTEXT_BATCH")) |v| h.host.context_batch = std.mem.eql(u8, v, "1");
+        if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
+        if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;
@@ -233,6 +247,18 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .park_prefill = if (v.park_prefill != null) struct {
+                fn f(p: *anyopaque, s: *lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.park_prefill.?(x.inner.ptr, s);
+                }
+            }.f else null,
+            .prefill_pair = if (v.prefill_pair != null) struct {
+                fn f(p: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair);
                 }
             }.f else null,
             .first = struct {
@@ -405,7 +431,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const structures = if (@hasField(@TypeOf(loaded), "structures")) loaded.structures else false;
     // the window the family can actually hold (a request's extent is rounded up past its tokens), else --context
     const served_window: i64 = if (@hasField(@TypeOf(loaded), "context_window")) (if (loaded.context_window) |w| @intCast(w) else window) else window;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null);
+    const edit_model = if (@hasField(@TypeOf(loaded), "edit_model")) loaded.edit_model else null;
+    try h.serve(io, loaded.facts, loaded.rows, .{ .edit_model = edit_model, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null, if (@hasDecl(F, "diskCounts")) &familyDisk(F).read else null);
     opened = true;
     // raw_exit: the OpenMP runtime hipBLAS brought stays loaded after the close, and its fini faults in libc exit()
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .raw_exit = true };

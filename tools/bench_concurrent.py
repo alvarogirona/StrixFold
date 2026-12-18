@@ -60,11 +60,11 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
     if not draft:
         body["draft"] = False
     if temperature > 0:
-        body.update(top_k=20, top_p=0.95)
+        body.update(top_k=item.get("top_k", 20), top_p=0.95)
     if item["kind"] == "chat":
         url = base + "/v1/chat/completions"
         body["messages"] = [{"role": "user", "content": item["prompt"]}]
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["chat_template_kwargs"] = {"enable_thinking": item.get("thinking", False)}
     else:
         url = base + "/v1/completions"
         body["prompt"] = item["prompt"]
@@ -81,6 +81,10 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             chunk = json.loads(line[5:])
+            if "error" in chunk:
+                raise RuntimeError(chunk["error"])
+            if item.get("require_model") and chunk.get("model") != model:
+                raise RuntimeError(f"requested {model}, received {chunk.get('model')}")
             usage = chunk.get("usage") or usage
             runtime = chunk.get("tensorfold") or runtime
             for choice in chunk.get("choices", []):
@@ -89,8 +93,12 @@ def _stream(base: str, model: str, item: dict, tokens: int, temperature: float, 
                 piece = choice.get("text") or delta.get("content") or delta.get("reasoning_content") or ""
                 if piece:
                     pieces.append((time.perf_counter(), len(piece)))
+                    if len(pieces) == 1 and "ready" in item:
+                        item["ready"].set()
     n = int(usage.get("completion_tokens", 0))
     out = {"prompt": item["name"], "seed": seed, "sent": sent, "first": None, "last": None, "tokens": n,
+           "prompt_tokens": usage.get("prompt_tokens"),
+           "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
            "pieces": pieces, "ttft_s": None, "decode_tps": None, "token_sha": runtime.get("token_sha")}
     if pieces:
         first, last = pieces[0][0], pieces[-1][0]

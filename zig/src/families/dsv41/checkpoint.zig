@@ -175,6 +175,7 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
             if (out.dtype != .bf16 and out.dtype != .f16) return error.UnexpectedTensor;
             out.dtype = .bf16;
             if (k.cols) |c| out.shape[0] = c[1] - c[0];
+            if (s.t.dtype == .f16) out.dtype = .bf16;
             if (k.rows) |r| out.shape[1] = r[1] - r[0];
         } else if (std.mem.eql(u8, k.part, "tr")) {
             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
@@ -221,6 +222,13 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
     if (!k.exl3) {
         const from = try dtypeOf(t.dtype);
         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
+        if (from == .bf16 and k.dtype.? == .f32) {
+            for (0..t.bytes.len / 2) |i| {
+                const hi = std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little);
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], @as(u32, hi) << 16, .little);
+            }
+            return;
+        }
         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
         if (from == .bf16 and k.dtype.? == .f32) return widenBf16(t.bytes, out);
         return error.UnsupportedConversion;

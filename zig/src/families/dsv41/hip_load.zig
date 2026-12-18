@@ -26,6 +26,7 @@ const vit_hip = @import("vit_hip.zig");
 pub const params = struct {
     pub const Convert = extern struct { in: u64, out: u64, count: u64 };
     pub const Add2Bf16 = extern struct { g0: u64, g1: u64, out: u64, count: u64 };
+    pub const AddF32 = extern struct { a: u64, b: u64, out: u64, count: u64 };
     pub const TopkI64 = extern struct { keys: u64, ks: i64, n: i32, k: i32, top: u64 };
     pub const TopkIndices = extern struct { score: u64, ss: i64, n: i32, k: i32, vis: u64, out: u64 };
     pub const ScatterRows = extern struct { src: u64, src_ld: i64, idx: u64, dst: u64, dst_ld: i64, bytes: i64, rows: i32 };
@@ -38,6 +39,9 @@ pub const params = struct {
     pub const GatherRows = extern struct { src: u64, dst: u64, idx: u64, rows: u64, src_rows: u64, bytes: u64, invalid: u64 };
     pub const CopyRows16 = extern struct { src: u64, src_ld: u64, dst: u64, dst_ld: u64, n16: u64 };
     pub const ArgmaxRows = extern struct { logits: u64, ld: u64, n: i32, out: u64 };
+    pub const ArgmaxHalf = extern struct { logits: u64, ld: u64, n: i32, first: i32, out: u64 };
+    pub const HeadMerge = extern struct { pairs: u64, rows: u32, world: u32, half: u32, out: u64 };
+    pub const HeadTopk = extern struct { logits: u64, ld: u64, n: i32, first: i32, want: i32, out: u64, stride: u64 };
     pub const Clock = extern struct { buf: u64, tag: u32, reset: u32, cap: u32, ns_q32: u64 };
     pub const L2Prefetch = extern struct { pf: ops_mod.Prefetch, delay_ns: i64, wave_ns: i64 };
     pub const RmsNorm = extern struct { x: u64, ldx: i64, w: u64, out: u64, ldo: i64, rows: i32, d: i32, factor: f32, eps: f32 };
@@ -72,6 +76,7 @@ pub const params = struct {
     pub const DenseGemv = extern struct { w: u64, x: u64, y: u64, k: i32, n: i32, rows: i32, ldx: i64, ldy: i64, accumulate: i32 };
     pub const DenseSwiglu = extern struct { g: u64, u: u64, ld: i64, h: u64, ldh: i64, rows: i32, width: i32, limit: f32 };
     pub const DenseEdit = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32 };
+    pub const DenseEditK = extern struct { r: u64, g: u64, alpha: f32, y: u64, ldy: i64, out: u64, ldo: i64, n: i32, accumulate: i32, rank: u32 };
     pub const GroupPlace = extern struct { pick: u64, counts: u64, ids: u64, count: u64, members: u64, p: i32, slots: i32, e: i32, maxm: i32 };
     pub const WorkList = extern struct { counts: u64, ids: u64, count: u64, maxu: i32, work_gu: u64, rows_gu: i32, n_gu: i32, work_d: u64, rows_d: i32, n_d: i32, skip_e: i32 };
     pub const ExpertsRotIn = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32 };
@@ -134,7 +139,7 @@ pub fn dense(kit: *const gpu.Kit) !?dense_mod.Kernels {
     const gemv = try optional(kit, "dense.gemv", params.DenseGemv);
     const swiglu = try optional(kit, "dense.swiglu", params.DenseSwiglu);
     if (gemv == null and swiglu == null) return null;
-    return .{ .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit) };
+    return .{ .gemv = gemv orelse return error.MissingKernel, .swiglu = swiglu orelse return error.MissingKernel, .edit = try optional(kit, "dense.edit", params.DenseEdit), .edit_k = try optional(kit, "dense.edit_k", params.DenseEditK) };
 }
 
 /// vision.hip's kernels (the tower, for text_image): null when the kit has none of them, an error when only some.
@@ -170,6 +175,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .to_f32 = try bind(kit, "glue.bf16_to_f32", p.Convert),
         .f16_to_f32 = try bind(kit, "glue.f16_to_f32", p.Convert),
         .add2_bf16 = try bind(kit, "glue.add2_bf16", p.Add2Bf16),
+        .add_f32 = try bind(kit, "glue.add_f32", p.AddF32),
         .topk_i64 = try bind(kit, "aux.topk_i64", p.TopkI64),
         .topk_indices = try bind(kit, "aux.topk_indices", p.TopkIndices),
         .scatter = try bind(kit, "glue.scatter_rows", p.ScatterRows),
@@ -184,6 +190,9 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .gather = try bind(kit, "glue.gather_rows", p.GatherRows),
         .copy16 = try bind(kit, "glue.copy_rows16", p.CopyRows16),
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
+        .argmax_half = try bind(kit, "glue.argmax_half", p.ArgmaxHalf),
+        .head_merge = try bind(kit, "glue.head_merge", p.HeadMerge),
+        .head_topk = try optional(kit, "aux.head_topk", p.HeadTopk),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -539,10 +548,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     var n: usize = 0x1000;
     const o: ops_mod.Ops = .{
         .pointwise = undefined, .movement = undefined, .family = undefined, .kit_owned = true,
-        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
+        .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .add_f32 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
         .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
@@ -553,6 +562,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.toF32(s, 16, 32, 100), .{.{ o.to_f32, p.Convert }});
     try expectPacked(o.f16ToF32(s, 16, 32, 100), .{.{ o.f16_to_f32, p.Convert }});
     try expectPacked(o.add2Bf16(s, 16, 32, 48, 100), .{.{ o.add2_bf16, p.Add2Bf16 }});
+    try expectPacked(o.addF32(s, 16, 32, 48, 100), .{.{ o.add_f32, p.AddF32 }});
     try expectPacked(o.topkI64(s, 16, 4096, 2, 4096, 512, 32), .{.{ o.topk_i64, p.TopkI64 }});
     try expectPacked(o.topkIndices(s, 16, 4096, 2, 4096, 2048, 32, 48), .{.{ o.topk_indices, p.TopkIndices }});
     try expectPacked(o.scatterRows(s, 16, 1024, 32, 48, 1024, 1024, 4), .{.{ o.scatter, p.ScatterRows }});
@@ -564,6 +574,9 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.copyRows(s, 16, 1024, 32, 2048, 1024, 4), .{.{ o.copy16, p.CopyRows16 }});
     try expectPacked(o.copyRows(s, 16, 1000, 32, 2000, 1000, 4), .{.{ o.strided, p.StridedCopy }});
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
+    try expectPacked(o.argmaxHalf(s, 16, 64640, 64640, 2, 32, true), .{.{ o.argmax_half.?, p.ArgmaxHalf }});
+    try expectPacked(o.headMerge(s, 16, 64640, 2, 2, 64640), .{.{ o.head_merge.?, p.HeadMerge }});
+    try expectPacked(o.headTopk(s, 16, 64640, 64640, 2, true, 40, 32, 528), .{.{ o.head_topk.?, p.HeadTopk }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});
@@ -591,13 +604,15 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
-    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };
+    const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n), .edit_k = fake(&n) };
     const dl: @import("weights.zig").Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 4096, .n = 5120, .k2 = 0, .dense = 0x10000 };
     try expectPacked(dense_mod.gemv(&dk, s, dl, 0x1000, 4096, 0x2000, 5120, 6, true), .{.{ dk.gemv, p.DenseGemv }});
     try expectPacked(dense_mod.swiglu(&dk, s, 0x1000, 0x2000, 1152, 0x3000, 1152, 6, 1152, 10.0), .{.{ dk.swiglu, p.DenseSwiglu }});
     // the edit (edit.zig) of a block's wo_b output in place, and of its shared down's added to the MoE sum
-    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
-    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
+    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0, .rank = 1 }, 0x3000, 5120, 0x3000, 5120, 5120, 6, false), .{.{ dk.edit.?, p.DenseEdit }});
+    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 6.0, .rank = 1 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit.?, p.DenseEdit }});
+
+    try expectPacked(dense_mod.edit(&dk, s, .{ .r = 0x1000, .g = 0x2000, .alpha = 0.25, .rank = 2 }, 0x3000, 5120, 0x4000, 5120, 5120, 6, true), .{.{ dk.edit_k.?, p.DenseEditK }});
 
     // vision.hip, on a 1920x1080 picture's shapes (8418 patches, 968 cells) through vit_hip.zig's launchers
     const vk: vit_hip.Kernels = .{ .linear = fake(&n), .rms_norm = fake(&n), .attention = fake(&n), .rope = fake(&n), .add = fake(&n), .silu_mul = fake(&n), .gelu = fake(&n), .unfold = fake(&n), .span = fake(&n) };

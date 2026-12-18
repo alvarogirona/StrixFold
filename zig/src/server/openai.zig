@@ -136,6 +136,13 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     try fields.probabilityOptions(cx, body);
     if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
     var input: chat.Input = .{ .fields = undefined };
+    const named = replyModel(srv, body);
+    if (srv.info.edit_model) |edit_model| {
+        if (body.get("model")) |m| {
+            if (m != .string or !std.mem.eql(u8, named, m.string)) return cx.refuse("unknown model variant");
+        }
+        input.edited = std.mem.eql(u8, named, edit_model);
+    }
     // an engine with vision takes image parts: their placeholders in the text, their bytes in input.images
     var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .max = srv.config.max_images };
     const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
@@ -179,7 +186,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         .stream = if (body.get("stream")) |s| s.truthy() else false,
         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
         .policy = policy,
-        .named = replyModel(srv, body),
+        .named = named,
     };
 }
 
@@ -312,6 +319,23 @@ const Run = struct {
         try o.put(r.a, "exact_mode", .{ .string = "exact" });
         if (reply.stop_sequence) |s| try o.put(r.a, "stop_sequence", .{ .string = s });
         try o.put(r.a, "tensorfold", reply.runtime);
+        const a = r.a;
+        const runtime = reply.runtime.object;
+        const prefill = runtime.get("prefill_seconds") orelse .null;
+        const decode = runtime.get("decode_seconds") orelse .null;
+        const prompt_s: f64 = if (prefill == .float) prefill.float else 0;
+        const decode_s: f64 = if (decode == .float) decode.float else 0;
+        const prompt_n = reply.prompt_tokens -| reply.cached_tokens;
+        const decode_n = reply.completion_tokens -| 1;
+        const timings = try json.newObject(a);
+        try timings.put(a, "cache_n", try json.intValue(a, reply.cached_tokens));
+        try timings.put(a, "prompt_n", try json.intValue(a, prompt_n));
+        try timings.put(a, "prompt_ms", .{ .float = prompt_s * 1000 });
+        try timings.put(a, "prompt_per_second", .{ .float = if (prompt_s > 0) @as(f64, @floatFromInt(prompt_n)) / prompt_s else 0 });
+        try timings.put(a, "predicted_n", try json.intValue(a, reply.completion_tokens));
+        try timings.put(a, "predicted_ms", .{ .float = decode_s * 1000 });
+        try timings.put(a, "predicted_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_n)) / decode_s else 0 });
+        try o.put(a, "timings", .{ .object = timings });
         try o.put(r.a, "speculative", reply.speculative);
     }
 
@@ -500,7 +524,7 @@ const Run = struct {
         if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
         var sink_state: StreamSink = .{ .run = r, .tools = tools };
         handed = true;
-        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .keep = StreamSink.keep, .sent = &r.sent }, gone) catch |e| {
+        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .keep = StreamSink.keep, .sent = &r.sent, .single_call = r.plan.policy.single }, gone) catch |e| {
             switch (e) {
                 error.Cancelled => return,
                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
@@ -522,10 +546,10 @@ const Run = struct {
             return;
         };
         if (r.v41()) {
-            // the calls once the reply has ended (the reasoning and content streamed as they came)
-            if (r.attachCalls(&reply) catch return) |calls| {
-                r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
-                const deltas = tool_parse.deltas(a, calls) catch return;
+            const calls = r.attachCalls(&reply) catch return;
+            if (calls != null and !reply.tool_calls_streamed) {
+                if (tools) r.prose() catch return;
+                const deltas = tool_parse.deltas(a, calls.?) catch return;
                 for (deltas) |d| r.emit(r.chunk(d, null) catch return) catch return;
             }
         } else if (tools) {

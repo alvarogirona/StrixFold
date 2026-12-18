@@ -244,6 +244,42 @@ test "rank 0 and rank 1 name a prompt's states alike: a pair's save, reconcile a
     try std.testing.expectEqual(pd.Outcome.hit, pd.Outcome.of(.ok, .ok));
 }
 
+test "a cancelled long prefill resumes at the last full 32K checkpoint on both ranks after restart" {
+    const a = std.testing.allocator;
+    const step = lanes.checkpoint_rows / block_tokens;
+    const ids = try a.alloc(u32, 3 * lanes.checkpoint_rows);
+    defer a.free(ids);
+    @memset(ids, 7);
+    var keys: [3 * step]Key = undefined;
+    const image = [_]image_key.KeySpan{.{ .at = lanes.checkpoint_rows - 20, .len = 60, .digest = image_key.imageDigest("crosses checkpoint") }};
+    disk.chainKeys(pd.seed("periodic"), std.mem.sliceAsBytes(ids), &image, &keys);
+    for ([_]u8{ 0, 1 }) |rank| {
+        var buf: [128]u8 = undefined;
+        const root = try testRoot(&buf, "periodic");
+        defer testRmTree(root);
+        const cfg: pd.Config = .{ .root = root, .budget = 1 << 30, .floor = 0, .queue = 1 << 20, .rate = 0, .free_override = 1 << 40, .follower = rank != 0 };
+        const id = try identityText(a, testParts(rank));
+        defer a.free(id);
+        {
+            const t = try pd.Tier.open(a, cfg, id, rank, test_slot, &test_planes);
+            defer t.close();
+            try testSave(t, &keys, step, rank);
+            try testSave(t, &keys, 2 * step, rank);
+            t.endPass(); // no final prompt snapshot
+            try std.testing.expect(t.flush(5 * std.time.ns_per_s));
+        }
+        const t = try pd.Tier.open(a, cfg, id, rank, test_slot, &test_planes);
+        defer t.close();
+        const k = t.longest(&keys, 0, 3 * step).?;
+        try std.testing.expectEqual(2 * step, k);
+        var slot: [test_slot]u8 = undefined;
+        var restored: [2 * step]Key = undefined;
+        try std.testing.expectEqual(pd.Load.ok, t.readState(keys[k - 1], k, &restored, &slot));
+        try std.testing.expectEqualSlices(Key, keys[0..k], &restored);
+        try std.testing.expectEqual(rank + 0x30, slot[0]);
+    }
+}
+
 test "a run whose submit fails queues nothing: its reservation comes back and its blocks go" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const gpa = failing.allocator();

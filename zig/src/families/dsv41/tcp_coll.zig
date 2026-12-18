@@ -25,7 +25,10 @@
 //!   TF_COLL_GPU_WAIT_S  a GPU wait longer than this many seconds fails the collective (1-600, default 10): tcp_host's
 //!                     host waits (this rank's block reaching pinned memory, the previous upload) and tcp_proxy's
 //!                     device waits (a free slot, the peer's block); plus TF_COLL_PROGRESS_MS: a late peer's limit
-//! and one that is this rank's own (not compared): TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
+//! Rank-local (not compared):
+//!   TF_COLL_ASYNC_MIB  tcp_proxy DMA fallback: exchange gathers >= N MiB on a helper (0: off)
+//!   TF_COLL_SEND_KIB  striped payload per socket per pass, in KiB (default 0: unbounded)
+//!   TF_COLL_GPU_WARN_S (0-600, default 2; 0: never), a GPU wait longer
 //! than this many seconds is logged when it ends, one line (rank, operation, site, bytes, chunk, ms, outcome)
 const std = @import("std");
 const gpu = @import("gpu");
@@ -101,6 +104,7 @@ pub const TcpColl = struct {
     reason: std.atomic.Value(u32) = .init(0),
     /// the gather begun by gatherBegin, which gatherEnd exchanges
     begun: ?Begun = null,
+    progress: ?Progress = null,
     /// the upload `uploaded` marks (its gather), for waitUploaded's log line
     trace: ?*Trace = null,
     trace_seq: u64 = 0,
@@ -124,6 +128,70 @@ pub const TcpColl = struct {
     /// A begun gather: its chunks' copies to pinned memory (and the own block's copy) queued on the copy stream.
     /// `whole`: blit staging, gathered in one piece at the end instead.
     const Begun = struct { site: coll.Site, send: u64, recv: u64, bytes: usize, chunk: usize, n: usize, whole: bool = false };
+
+    /// One in-flight gather, just like the synchronous transport. Only the worker touches
+    /// the bulk wire and copy stream between submit and finish. The model thread retains
+    /// ownership of the compute stream (including the wait for the uploaded event).
+    const Progress = struct {
+        io: std.Io,
+        min_bytes: usize,
+        thread: std.Thread = undefined,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        job: ?Begun = null,
+        failure: ?coll.Error = null,
+        stop: bool = false,
+
+        fn run(p: *Progress, t: *TcpColl, ctx: gpu.Context) void {
+            const ready = if (ctx.makeCurrent()) |_| true else |_| false;
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            while (true) {
+                while (p.job == null and !p.stop) p.cond.waitUncancelable(p.io, &p.mutex);
+                if (p.stop) return;
+                const b = p.job.?;
+                p.mutex.unlock(p.io);
+                const failure: ?coll.Error = if (!ready) t.gpuFail() else if (t.transfer(b)) |_| null else |err| err;
+                p.mutex.lockUncancelable(p.io);
+                p.failure = failure;
+                p.job = null;
+                p.cond.broadcast(p.io);
+            }
+        }
+
+        fn submit(p: *Progress, b: Begun) void {
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            std.debug.assert(p.job == null);
+            p.job = b;
+            p.cond.signal(p.io);
+        }
+
+        fn finish(p: *Progress) coll.Error!void {
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            while (p.job != null) p.cond.waitUncancelable(p.io, &p.mutex);
+            if (p.failure) |err| return err;
+        }
+
+        fn shutdown(p: *Progress) void {
+            p.mutex.lockUncancelable(p.io);
+            p.stop = true;
+            p.cond.broadcast(p.io);
+            p.mutex.unlock(p.io);
+            p.thread.join();
+        }
+    };
+
+    pub fn enableProgress(t: *TcpColl, io: std.Io, ctx: *const gpu.Context) !void {
+        const mib = try envInt(u16, "TF_COLL_ASYNC_MIB", 0);
+        if (mib == 0 or t.staging != .dma) return;
+        t.progress = .{ .io = io, .min_bytes = @as(usize, mib) << 20 };
+        errdefer t.progress = null;
+        const p = &t.progress.?;
+        p.thread = try std.Thread.spawn(.{}, Progress.run, .{ p, t, ctx.* });
+        std.log.info("collectives: asynchronous DMA exchange from {d} MiB", .{mib});
+    }
 
     pub fn coll_(t: *TcpColl) coll.Coll {
         return .{ .ptr = t, .vtable = &vtable, .rank = t.rank, .world = 2, .capturable = false };
@@ -315,6 +383,7 @@ pub const TcpColl = struct {
         const own = recv + @as(u64, t.rank) * bytes;
         if (own != send) gpu.copyD2DAsync(t.d, t.copy.handle, own, send, bytes) catch return t.gpuFail();
         t.begun = .{ .site = site, .send = send, .recv = recv, .bytes = bytes, .chunk = chunk, .n = n };
+        if (t.progress) |*p| if (bytes >= p.min_bytes) p.submit(t.begun.?);
     }
 
     /// The second half: each chunk is exchanged as soon as its copy lands and its upload is queued on the copy stream
@@ -324,8 +393,18 @@ pub const TcpColl = struct {
         const t: *TcpColl = @ptrCast(@alignCast(ptr));
         const b = t.begun orelse return t.misuse("a gather ended that was never begun");
         t.begun = null;
+        if (!b.whole and t.progress != null and b.bytes >= t.progress.?.min_bytes) {
+            try t.progress.?.finish();
+        } else {
+            if (t.status()) |e| return e;
+            if (b.whole) return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
+            try t.transfer(b);
+        }
         if (t.status()) |e| return e;
-        if (b.whole) return allGather(ptr, stream, b.site, b.send, b.recv, b.bytes);
+        stream.wait(t.uploaded) catch return t.gpuFail();
+    }
+
+    fn transfer(t: *TcpColl, b: Begun) coll.Error!void {
         try t.waitUploaded(); // rx is about to be overwritten
         const tx = t.tx.?.bytes[0..b.bytes];
         const rx = t.rx.?.bytes[0..b.bytes];
@@ -342,7 +421,6 @@ pub const TcpColl = struct {
         t.upload_pending = true;
         t.upload_trace_seq = t.trace_seq;
         t.uploading = .{ .op = "upload", .site = b.site, .bytes = b.bytes, .chunk = b.n - 1, .chunks = b.n };
-        stream.wait(t.uploaded) catch return t.gpuFail();
     }
 
     fn abort(ptr: *anyopaque, reason: coll.Reason) void {
@@ -353,6 +431,10 @@ pub const TcpColl = struct {
 
     fn close(ptr: *anyopaque) void {
         const t: *TcpColl = @ptrCast(@alignCast(ptr));
+        if (t.progress) |*p| {
+            t.w.abort();
+            p.shutdown();
+        }
         t.w.close(std.time.ns_per_s);
         // the copy stream may still write tx (a begun or failed chunked gather's copies) or read rx: a bounded wait
         // for it before the buffers go, else they leak below
@@ -396,6 +478,7 @@ pub fn settingsFromEnv(control_port: u16) !Settings {
     };
     if (c.getenv("TF_TP_STRIPE")) |v| s.stripe = try @import("link.zig").parseIp(std.mem.span(v));
     s.opt.stripe_min = (try envInt(usize, "TF_COLL_STRIPE_MIB", 4)) << 20;
+    s.opt.send_quantum = @as(usize, try envInt(u16, "TF_COLL_SEND_KIB", 0)) << 10;
     s.opt.rto_min_us = try envInt(c_int, "TF_COLL_RTO_MIN_US", 8000);
     s.opt.progress_ns = (try envInt(u64, "TF_COLL_PROGRESS_MS", 2000)) * std.time.ns_per_ms;
     if (c.getenv("TF_COLL_STAGING")) |v| s.staging = std.meta.stringToEnum(Staging, std.mem.span(v)) orelse return error.BadSetting;

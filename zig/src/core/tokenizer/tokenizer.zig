@@ -155,8 +155,34 @@ pub const Tokenizer = struct {
             var pieces: std.ArrayList(steps.Piece) = .empty;
             try pieces.append(ctx.a, .{ .text = part, .first = lead });
             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
-            for (pieces.items) |piece| try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+            try t.encodePieces(ctx, pieces.items, ids);
             if (kept) |k| k.put(part, lead, ids.items[from..]);
+        }
+    }
+
+    // Inside a long changed message the segment memo misses, but many BPE
+    // pieces repeat. Only cache post-pretokenizer bytes, never raw text.
+    // Offsets survive ids growing; piece text lives in the encode arena.
+    fn encodePieces(t: *const Tokenizer, ctx: *steps.Context, pieces: []const steps.Piece, ids: *std.ArrayList(u32)) Error!void {
+        if (t.model.kind != .bpe or pieces.len < 512) {
+            for (pieces) |piece| try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+            return;
+        }
+        const Entry = struct { text: []const u8 = "", start: usize = 0, len: usize = 0 };
+        const slots = try t.allocator.alloc(Entry, 2048);
+        defer t.allocator.free(slots);
+        @memset(slots, .{});
+        for (pieces) |piece| {
+            const text = piece.text;
+            const entry = &slots[std.hash.Wyhash.hash(0, text) % slots.len];
+            if (entry.len != 0 and std.mem.eql(u8, entry.text, text)) {
+                try ids.ensureUnusedCapacity(ctx.a, entry.len);
+                ids.appendSliceAssumeCapacity(ids.items[entry.start..][0..entry.len]);
+                continue;
+            }
+            const start = ids.items.len;
+            try t.model.tokenize(ctx, &t.vocab, text, ids);
+            entry.* = .{ .text = text, .start = start, .len = ids.items.len - start };
         }
     }
 
@@ -343,6 +369,40 @@ test "byte-level BPE with merges, added tokens and decode" {
     try std.testing.expectEqualStrings("ab abc", skipped);
     try std.testing.expectEqual(@as(?u32, 7), t.specialTokenId("<|end|>"));
     try std.testing.expectEqual(@as(usize, 1), t.flagged_specials.len);
+}
+
+test "repeated BPE pieces preserve multi-token outputs through growth and slot collisions" {
+    const json =
+        \\{"pre_tokenizer":{"type":"WhitespaceSplit"},
+        \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2,"c":3},"merges":[["a","b"]]}}
+    ;
+    const a = std.testing.allocator;
+    var t = try parse(a, json);
+    defer t.deinit();
+    var words: std.ArrayList(u8) = .empty;
+    defer words.deinit(a);
+    for (0..2048) |_| try words.appendSlice(a, "abc cab ab ");
+    const encoded = try t.encode(a, words.items);
+    defer a.free(encoded);
+    try std.testing.expectEqual(@as(usize, 2048 * 5), encoded.len);
+    for (0..2048) |i| try std.testing.expectEqualSlices(u32, &.{ 2, 3, 3, 2, 2 }, encoded[5 * i ..][0..5]);
+
+    // More distinct words than slots, then reverse to hit and evict entries.
+    words.clearRetainingCapacity();
+    var expected: std.ArrayList(u32) = .empty;
+    defer expected.deinit(a);
+    for (0..8192) |i| {
+        const bits = @min(i, 8191 - i);
+        for (0..12) |j| {
+            const one = (bits >> @intCast(j)) & 1 != 0;
+            try words.append(a, if (one) 'c' else 'b');
+            try expected.append(a, if (one) 3 else 1);
+        }
+        try words.append(a, ' ');
+    }
+    const collisions = try t.encode(a, words.items);
+    defer a.free(collisions);
+    try std.testing.expectEqualSlices(u32, expected.items, collisions);
 }
 
 test "with the memo, long segments encode as without it, and the second encode takes their kept ids" {

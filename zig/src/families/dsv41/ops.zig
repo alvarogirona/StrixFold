@@ -22,6 +22,7 @@ pub const Ops = struct {
     to_f32: gpu.Function,
     f16_to_f32: gpu.Function,
     add2_bf16: gpu.Function,
+    add_f32: gpu.Function,
     topk_i64: gpu.Function,
     topk_indices: gpu.Function,
     scatter: gpu.Function,
@@ -36,6 +37,10 @@ pub const Ops = struct {
     gather: gpu.Function,
     copy16: gpu.Function,
     argmax_rows: gpu.Function,
+    // TF_DS_HEAD_ARGMAX (HIP kit only): a rank's half argmax, (value, local id) a row, and the ranks' merge
+    argmax_half: ?gpu.Function = null,
+    head_merge: ?gpu.Function = null,
+    head_topk: ?gpu.Function = null, // sampled rows: a rank's half's top `want` (value, local id) candidates
     gpu_clock: ?gpu.Function, // profiles only
     /// HIP: nanoseconds a tick of the device's constant wall clock in 32.32 fixed point, glue.clock's last parameter
     /// (CUDA's %globaltimer counts nanoseconds itself).
@@ -118,6 +123,18 @@ pub const Ops = struct {
         a.add(out);
         a.add(@as(u64, count));
         try go(o.add2_bf16, s, blocks(count, 256), 256, &a);
+    }
+
+    /// out = a + b, one fp32 add each (the shared expert's overlap buffer; out may alias a).
+    pub fn addF32(o: *const Ops, s: gpu.Stream, a: u64, b: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        var x: gpu.Args = .{};
+        x.add(a);
+        x.add(b);
+        x.add(out);
+        x.add(@as(u64, count));
+        const n = if (comptime gpu.backend == .hip) (count + 3) / 4 else count;
+        try go(o.add_f32, s, blocks(n, 256), 256, &x);
     }
 
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no
@@ -299,6 +316,50 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(n)));
         a.add(out);
         try go(o.argmax_rows, s, rows, 1024, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX: each row's argmax over this rank's half (the same choice as argmaxRows) as an 8-byte
+    /// (value f32, local id u32) pair into out [rows]; `first` marks the half that holds vocabulary index 0 (rank 0),
+    /// whose row[0]-is-NaN rows report a NaN value (headMerge's token then is 0).
+    pub fn argmaxHalf(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, out: u64, first: bool) !void {
+        if (rows == 0 or n == 0) return;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intFromBool(first)));
+        a.add(out);
+        try go(o.argmax_half orelse return error.NoHeadArgmaxKernel, s, rows, 1024, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX's merge: pairs [world, rows] (rank order) of each rank's half (value, local id) into out
+    /// [rows] u32, the global token argmaxRows takes over [rank 0 half | rank 1 half] (the larger value, the lower id
+    /// on a tie, NaN never larger, 0 when rank 0's row[0] was NaN).
+    pub fn headMerge(o: *const Ops, s: gpu.Stream, pairs: u64, rows: usize, world: usize, half: usize, out: u64) !void {
+        if (rows == 0) return;
+        var a: gpu.Args = .{};
+        a.add(pairs);
+        a.add(@as(u32, @intCast(rows)));
+        a.add(@as(u32, @intCast(world)));
+        a.add(@as(u32, @intCast(half)));
+        a.add(out);
+        try go(o.head_merge orelse return error.NoHeadArgmaxKernel, s, blocks(rows, 32), 32, &a);
+    }
+
+    /// TF_DS_HEAD_ARGMAX's sampled rows: each row's `want` largest non-NaN logits of this rank's half as (value f32,
+    /// local id u32) pairs into out (a row stride `stride` bytes: a u64 flag at offset 0, then `want` pairs, unused
+    /// pairs (-inf, 0xffffffff)); `first` marks the half that holds vocabulary index 0.
+    pub fn headTopk(o: *const Ops, s: gpu.Stream, logits: u64, ld: usize, n: usize, rows: usize, first: bool, want: usize, out: u64, stride: usize) !void {
+        if (rows == 0 or n == 0 or want == 0) return;
+        var a: gpu.Args = .{};
+        a.add(logits);
+        a.add(@as(u64, ld));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intFromBool(first)));
+        a.add(@as(c_int, @intCast(want)));
+        a.add(out);
+        a.add(@as(u64, stride));
+        try go(o.head_topk orelse return error.NoHeadTopkKernel, s, rows, 1024, &a);
     }
 
     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile; on HIP the wall clock scaled to ns).
