@@ -86,6 +86,7 @@ pub const params = struct {
     pub const DownCombine = extern struct { z: u64, pick: u64, svh_d: u64, y: u64, wts: u64, add: u64, out: u64, p: i32, d: i32, splits: i32, e: i32, slots: i32, store_y: i32 };
     pub const DecodePrep = extern struct { x: u64, x_stride: i32, pick: u64, suh_g: u64, suh_u: u64, xg: u64, xu: u64, d: i32, slots: i32, e: i32, r: i32, ids: u64, count: u64, members: u64, maxm: i32, wts: u64, y: u64, add: u64, out: u64, d_out: i32, store_y: i32, epoch: u64 };
     pub const GroupedCp = extern struct { xa: u64, xb: u64, wa: u64, wb: u64, ka: u64, kb: u64, ids: u64, count: u64, members: u64, z: u64, k: i32, n: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
+    pub const GroupedCpFused = extern struct { xg: u64, xu: u64, gate: u64, up: u64, down: u64, kg: u64, ku: u64, kd: u64, ids: u64, count: u64, members: u64, z: u64, cnt_d: u64, ctl: u64, d: i32, i: i32, p: i32, splits: i32, maxm: i32, slots: i32, epi: exl3_experts.DecodeEpi };
     // exl3_experts.zig pfPlan: every exl3.pf_experts kernel takes the plan's one by-value struct (232 B)
     pub const PfExperts = extern struct { a: exl3_experts.PfArgs };
     pub const PfExpertsRange = extern struct { a: exl3_experts.PfArgs, first: u32, rows: u32 };
@@ -438,6 +439,8 @@ pub fn exl3Experts(kit: *const gpu.Kit) !exl3_experts.Kernels {
             const epi = try specValue(e, "epi", 2);
             if (epi < 1) return error.KitManifest;
             k.cp[r][epi - 1] = try bindAt(kit, i, "exl3.experts.grouped_cp", p.GroupedCp);
+        } else if (std.mem.eql(u8, e.k.id, "exl3.experts.grouped_cp_fused")) {
+            k.cp_fused[r] = try bindAt(kit, i, "exl3.experts.grouped_cp_fused", p.GroupedCpFused);
         }
     }
     k.pf = try pfExperts(kit);
@@ -712,6 +715,13 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const dsc: exl3_experts.DecodeScratch = .{ .rows = 16, .slots = 7, .xg = 0x200000, .xu = 0x210000, .xd = 0x220000, .z = 0x230000, .y = 0x240000, .cnt_gu = 0x250000, .cnt_d = 0x260000, .epoch = 0x270000, .ready = 0x280000, .ready_cnt = 0x290000, .ids = 0x2a0000, .count = 0x2b0000, .members = 0x2c0000 };
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
+    });
+    try expectPacked(exl3_experts.decodeGrouped(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0, 0x300000), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp },
+    });
+    xk.cp_fused[rg] = fake(&n);
+    try expectPacked(exl3_experts.decodeGrouped(&xk, s, ex, dsc, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0, 0x300000), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
 }
 

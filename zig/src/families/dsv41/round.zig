@@ -244,6 +244,7 @@ pub const Round = struct {
     bucket: usize = 0,
     context_batch: bool = false,
     ordered_experts: bool = false,
+    grouped_ctl: u64 = 0,
     glue: u64, // int64 [glue_n, max_rows]
     // RoundDecoder.inputs: one int64 buffer of five rows (ids, positions, slots, the extent's base and end). The
     // served [5, R] puts the positions R * 8 bytes in, 16-byte aligned at even R only. Here each row is R rounded up
@@ -410,6 +411,16 @@ pub const Round = struct {
         rd.context_batch = false;
         rd.ordered_experts = gpu.backend == .hip and !gpu.features.pdl and
             if (std.c.getenv("TF_DS_ORDERED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        rd.grouped_ctl = 0;
+        if (gpu.backend == .hip and two2d(e) == null and !rd.ordered_experts) {
+            if (std.c.getenv("TF_DS_GROUPED_MOE")) |v| {
+                if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                    if (e.ex.cp_fused[1] == null) return error.MissingKernel;
+                    rd.grouped_ctl = try a.take(8);
+                    try prompt.fill(e, rd.grouped_ctl, 0, 8);
+                }
+            }
+        }
         rd.has_cand = false;
         rd.kk = 0;
         rd.glue = try a.take(glue_n * max_rows * 8); // glue rows at max_rows apart
@@ -1120,7 +1131,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         }
         try prompt.compactSlots(e, rd.pick, rd.mw, rd.pick_r, rd.mw_r, sl, R);
         xsd.slots = sl - 1;
-        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit);
+        try exl3_experts.decodeGrouped(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick_r, rd.mw_r, rd.moeOut(e), R, c.swiglu_limit, rd.grouped_ctl);
         if (side) {
             try e.s.wait(rd.sjoin.?);
             try e.ops.addF32(e.s, rd.moeOut(e), rd.sh_out, rd.moeOut(e), R * c.hidden);
@@ -1132,7 +1143,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
+    } else try exl3_experts.decodeGrouped(e.ex, e.s, lay.experts, xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit, rd.grouped_ctl);
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {

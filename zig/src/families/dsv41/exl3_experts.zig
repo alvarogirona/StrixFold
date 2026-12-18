@@ -62,6 +62,7 @@ pub const Kernels = struct {
     mma: [3]?gpu.Function = @splat(null), // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
     rows: [3]?gpu.Function = @splat(null), // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
     cp: [3][2]?gpu.Function = @splat(@splat(null)), // grouped_cp_kernel<CB, 8, 4, 3, LO, HI, EPI> by range(), EPI - 1
+    cp_fused: [3]?gpu.Function = @splat(null),
     /// The AMD kit's prompt experts (exl3.pf_experts.*, hip_load.zig); null in a CUDA build or a kit without them.
     pf: ?Pf = null,
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
@@ -569,7 +570,31 @@ pub const DecodeLaunch = struct {
 /// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
 /// dependents.
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    return decodeGrouped(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, 0);
+}
+
+/// ctl is a private pair of zeroed device counters, reset by the last workgroup.
+/// The fused kernel must publish per-expert readiness even on ordered HIP streams.
+pub fn decodeGrouped(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, ctl: u64) !void {
     var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+    if (ctl != 0 and sc.epoch != 0 and sc.ready != 0 and sc.ready_cnt != 0) {
+        const rg = @max(ls[1].range, ls[2].range);
+        if (k.cp_fused[rg]) |f| {
+            const sk = (try config(ex.dims, ex.width, true))[2];
+            var args: gpu.Args = .{};
+            for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.down_ptr, ex.gate_k2, ex.up_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z, sc.cnt_d, ctl }) |v| args.add(v);
+            for ([_]usize{ ex.dims, ex.width, r * sc.slots, sk, r, sc.slots }) |v| i32a(&args, v);
+            args.add(DecodeEpi{
+                .pick = pick, .E = @intCast(ex.count), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d,
+                .xd = sc.xd, .limit = limit, .act_mode = act_f32, .svh_d = ex.svh_d, .y = sc.y, .wts = wts,
+                .out = out, .cnt = sc.cnt_gu, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch,
+            });
+            try gpu.launch.launch(k.decode_prep, ls[0].cfg, s, &ls[0].args);
+            // gfx1151: four persistent workgroups per CU. Only real expert
+            // places enter the task queue, including the shared expert once.
+            return gpu.launch.launch(f, .{ .grid = .{ .x = 160 }, .block = .{ .x = 128 } }, s, &args);
+        }
+    }
     var fs: [3]gpu.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
         .prep => k.decode_prep,
