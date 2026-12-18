@@ -219,6 +219,7 @@ const Host = struct {
         if (getenv("TF_DS_CONTEXT_BATCH")) |v| h.host.context_batch = std.mem.eql(u8, v, "1");
         if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
         if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");
+        if (getenv("TF_DS_CANONICAL_PREFILL")) |v| h.host.canonical_prefill = std.mem.eql(u8, v, "1");
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;
@@ -249,6 +250,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, budget_ns: u64) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_slice.?(x.inner.ptr, s, budget_ns);
+                }
+            }.f else null,
+            .canonical_prefill = if (v.canonical_prefill != null) struct {
+                fn f(p: *anyopaque, s: *lanes.Stream, original: usize) anyerror!void {
+                    const x = bind(p);
+                    return x.inner.vtable.canonical_prefill.?(x.inner.ptr, s, original);
                 }
             }.f else null,
             .park_prefill = if (v.park_prefill != null) struct {

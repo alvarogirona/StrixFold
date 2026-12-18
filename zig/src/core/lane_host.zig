@@ -59,6 +59,8 @@ pub const LaneHost = struct {
     context_batch: bool = false,
     admit_budget_ns: u64 = 0, // zero preserves drain-all admission
     pack_prompts: bool = false,
+    canonical_prefill: bool = false,
+    pending: ?Replay = null,
     finish_rounds: u32 = 0,
     filling: ?*Job = null, // current sliced prompt, including while a short text request cuts in
     rotate_prefill: bool = false,
@@ -73,6 +75,76 @@ pub const LaneHost = struct {
     const finish_ns: i96 = 5 * std.time.ns_per_s;
     const finish_left: i64 = 256;
     const window_ns: i96 = 2 * std.time.ns_per_s;
+
+    // At most one completed turn, never a request, sink, sampled state or
+    // image payload. Move the owned ids out of the stream before retiring it.
+    const Replay = struct {
+        context: std.ArrayList(u32),
+        original: usize,
+        spans: []const pc.KeySpan,
+        edited: bool,
+
+        fn deinit(r: *Replay, a: Allocator) void {
+            r.context.deinit(a);
+            a.free(r.spans);
+        }
+
+        fn interrupted(ctx: *anyopaque) bool {
+            const h = self(ctx);
+            h.lock();
+            defer h.unlock();
+            return h.closing or h.queued.items.len != 0 or h.cancels.items.len != 0 or h.admitted.items.len != 0;
+        }
+
+        fn fits(store: *pc.Store, at: u32) bool {
+            const bytes = store.family.vtable.bytes(store.family.ptr, at);
+            return bytes <= store.room();
+        }
+
+        fn save(ctx: *anyopaque, s: *lanes.Stream, at: u32) void {
+            const h = self(ctx);
+            if (interrupted(h)) return;
+            const store = h.cache.?;
+            h.cache_lock.lockUncancelable(h.io);
+            defer h.cache_lock.unlock(h.io);
+            const ids = if (s.cache_key.len != 0) s.cache_key else s.prompt();
+            if (fits(store, at) and store.keepSealed(ids, s.cache_spans, at, s, &.{}))
+                std.log.info("canonical prefill: saved {d} from {d} ({d} images, edited={})", .{ at, s.cached, s.images.len, s.edited });
+        }
+
+        fn run(r: *Replay, h: *LaneHost) !void {
+            const be = h.core.backend;
+            const replay = be.vtable.canonical_prefill orelse return;
+            const store = h.cache orelse return;
+            if (interrupted(h)) return;
+            const a = h.gpa;
+            const ids = r.context.items;
+            const key = if (r.edited or r.spans.len != 0) try pc.keyIds(a, ids, r.spans) else null;
+            defer if (key) |k| a.free(k);
+            if (r.edited) pc.image_key.tagEdit(key.?);
+            // Only the engine thread mutates the store. Never keep this borrow
+            // in the pending queue, or hold the cache lock over GPU work.
+            const entry = store.peekEntry(key orelse ids, r.spans, &.{}) orelse return;
+            if (entry.at > r.original or !fits(store, @intCast(ids.len))) return;
+            const images = try a.alloc(lanes.stream.Image, r.spans.len);
+            defer a.free(images);
+            for (images, r.spans) |*img, sp| {
+                if (@as(usize, sp.at) + sp.len > entry.at) return;
+                img.* = .{ .at = sp.at, .tokens = sp.len, .digest = sp.digest, .bytes = &.{} };
+            }
+            var s = try lanes.Stream.init(a, .{
+                .id = "canonical", .prompt = &.{}, .max_new = 0, .drafts = false, .edited = r.edited,
+                .images = images, .cache_key = key orelse &.{}, .cache_spans = r.spans,
+                .cancel_check = .{ .ptr = h, .check = interrupted },
+                .reuse = .{ .at = entry.at, .saved = entry.saved, .hook = .{ .ptr = h, .at = save } },
+            });
+            s.prompt_len = ids.len;
+            s.context = r.context;
+            r.context = .empty;
+            defer s.deinit(a);
+            try replay(be.ptr, &s, r.original);
+        }
+    };
 
     const Job = struct {
         host: *LaneHost,
@@ -168,6 +240,8 @@ pub const LaneHost = struct {
         h.mutex.unlock(h.io);
         if (h.thread) |t| t.join();
         h.thread = null;
+        if (h.pending) |*r| r.deinit(h.gpa);
+        h.pending = null;
         h.queued.deinit(h.gpa);
         h.admitted.deinit(h.gpa);
         h.cancels.deinit(h.gpa);
@@ -366,6 +440,15 @@ pub const LaneHost = struct {
 
     fn finish(h: *LaneHost, job: *Job, reason: Reason, message: []const u8) void {
         job.reported();
+        if (h.canonical_prefill and h.cache != null and h.core.backend.vtable.canonical_prefill != null and
+            job.started and (reason == .stop or reason == .length) and job.cacheable() and
+            job.stream.emitted().len > h.cache.?.rules.tail and job.request.chunks.len == 0)
+        {
+            if (h.pending) |*r| r.deinit(h.gpa);
+            h.pending = .{ .context = job.stream.context, .spans = job.spans, .original = job.stream.prompt_len, .edited = job.request.edited };
+            job.stream.context = .empty;
+            job.spans = &.{};
+        }
         if (h.encoder(job.request)) |x| x.forget(x.ctx, job.request.images);
         h.gpa.free(job.marks);
         job.freeKey();
@@ -999,6 +1082,15 @@ pub const LaneHost = struct {
                 continue;
             }
             if (h.core.activeCount() == 0 and h.filling == null and h.parked == null) {
+                if (h.pending != null and h.queued.items.len == 0 and h.admitted.items.len == 0 and h.cancels.items.len == 0) {
+                    var work = h.pending.?;
+                    h.pending = null;
+                    h.unlock();
+                    defer work.deinit(h.gpa);
+                    work.run(h) catch |err| if (err != error.Cancelled)
+                        std.log.warn("canonical prefill skipped: {s}", .{@errorName(err)});
+                    continue;
+                }
                 if (h.cancels.items.len == 0 and (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes))
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
                 h.unlock();
@@ -1065,6 +1157,72 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+test "canonical replay seals image and variant ids, yields to arrivals, never evicts or counts a hit" {
+    const gpa = std.testing.allocator;
+    const Rig = struct {
+        host: *LaneHost,
+        calls: usize = 0,
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 1;
+        }
+        fn save(ptr: *anyopaque, _: ?*anyopaque, _: u32) !pc.Saved {
+            return ptr;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
+            unreachable;
+        }
+        fn drop(_: *anyopaque, _: pc.Saved) void {}
+        fn replay(ptr: *anyopaque, s: *lanes.Stream, original: usize) !void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.calls += 1;
+            try std.testing.expectEqual(@as(usize, 4), original);
+            try std.testing.expect(s.edited and !s.drafts and s.max_new == 0 and s.reuse.at == 3);
+            try std.testing.expect(s.images[0].bytes.len == 0 and s.images[0].source.len == 0);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }, s.prompt());
+            try std.testing.expect(!s.isCancelled());
+            if (r.calls == 1) {
+                var arriving: LaneHost.Job = undefined;
+                try r.host.queued.append(gpa, &arriving);
+                try std.testing.expect(s.isCancelled());
+            }
+            const hook = s.reuse.hook.?;
+            hook.at(hook.ptr, s, 6);
+            if (r.calls == 1) _ = r.host.queued.pop();
+        }
+    };
+    var fake: lanes.fake.Fake = .{ .gpa = gpa };
+    defer fake.deinit();
+    var vt = fake.backend().vtable.*;
+    vt.canonical_prefill = Rig.replay;
+    var core: lanes.Engine = undefined;
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+    defer host.stop();
+    var rig = Rig{ .host = &host };
+    core.backend = .{ .ptr = &rig, .vtable = &vt };
+    var store = pc.Store.init(gpa, .{ .ptr = &rig, .vtable = &.{
+        .bytes = Rig.bytes, .save = Rig.save, .restore = Rig.restore, .drop = Rig.drop,
+    } }, .{ .tail = 1 }, 2);
+    defer store.deinit();
+    host.cache = &store;
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
+    const spans = [_]pc.KeySpan{.{ .at = 1, .len = 2, .digest = @splat(1) }};
+    const key = try pc.keyIds(gpa, &ids, &spans);
+    defer gpa.free(key);
+    pc.image_key.tagEdit(key);
+    try std.testing.expect(store.keepSealed(key[0..4], &spans, 3, null, &.{}));
+    for ([_]u32{ 3, 6 }) |expected| {
+        var r: LaneHost.Replay = .{ .original = 4, .context = .empty, .spans = try gpa.dupe(pc.KeySpan, &spans), .edited = true };
+        defer r.deinit(gpa);
+        try r.context.appendSlice(gpa, &ids);
+        try r.run(&host);
+        try std.testing.expectEqual(expected, store.peekSealed(key, &spans, &.{}));
+    }
+    try std.testing.expect(!LaneHost.Replay.fits(&store, 7));
+    try std.testing.expectEqual(@as(u64, 0), store.counts.hits + store.counts.misses + store.counts.evicted);
+    pc.image_key.tagEdit(key);
+    try std.testing.expectEqual(@as(u32, 0), store.peekSealed(key, &spans, &.{}));
+}
 
 test "a lane host serves the core's own tokens, in order, and cancels between rounds" {
     const gpa = std.testing.allocator;

@@ -299,6 +299,24 @@ fn markEnds(marks: []const u32, at: usize) bool {
 // A streamed disk block alone cannot restore the window rings. Snapshot at
 // absolute chunk ends so a retry (including one from a fine tail) stays aligned.
 pub const checkpoint_rows = 32 * 1024;
+// Only complete encoder blocks that any longer continuation reads in
+// exactly this shape. Leave the replay window and any adaptive tail alone.
+fn canonicalEnd(original: usize, len: usize, from: usize, window: usize) ?usize {
+    const end = (len -| window) / model.chunk_rows * model.chunk_rows;
+    if (window == 0 or from == 0 or from > original or end <= original or end - from > 4 * model.chunk_rows) return null;
+    return end;
+}
+
+test "canonical replay stops before the window, never cold, partial or unbounded" {
+    const c = model.chunk_rows;
+    try std.testing.expectEqual(@as(?usize, null), canonicalEnd(c + 10, 2 * c + 127, c, 128));
+    try std.testing.expectEqual(@as(?usize, 2 * c), canonicalEnd(c + 10, 2 * c + 128, c, 128));
+    try std.testing.expectEqual(@as(?usize, 6 * c), canonicalEnd(5 * c + 777, 6 * c + 800, 5 * c + 512, 128));
+    try std.testing.expectEqual(@as(?usize, null), canonicalEnd(c, 2 * c + 128, 0, 128));
+    try std.testing.expectEqual(@as(?usize, null), canonicalEnd(c, 6 * c + 128, c, 128));
+    try std.testing.expectEqual(@as(?usize, null), canonicalEnd(2 * c, 2 * c + 800, c, 128));
+}
+
 fn keepAt(at: usize, len: usize, replay: usize, last_end: usize, tail: bool, marks: []const u32) bool {
     if (at == 0 or at >= len or at > replay) return false;
     return at % checkpoint_rows == 0 or tail or at == last_end or markEnds(marks, at);
@@ -853,6 +871,7 @@ pub const Lanes = struct {
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
     built: Built = .{},
     prof: ?Profile = null,
+    canonical: bool = false,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
@@ -902,6 +921,7 @@ pub const Lanes = struct {
         return .{ .ptr = self, .vtable = &.{
             .prefill = prefillFn,
             .prefill_slice = prefillSliceFn,
+            .canonical_prefill = canonicalFn,
             .park_prefill = parkPrefillFn,
             .prefill_pair = prefillPairFn,
             .first = firstFn,
@@ -981,6 +1001,47 @@ pub const Lanes = struct {
     /// the chunks the gates checked; the host's chunk plan is not followed), the head's draw of the first token.
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         _ = try prefillSliceFn(ptr, s, std.math.maxInt(u64));
+    }
+
+    fn canonicalFn(ptr: *anyopaque, s: *lanes.Stream, original: usize) anyerror!void {
+        const self = of(ptr);
+        const m = self.m;
+        if (gpu.backend != .hip or !@import("prompt.zig").replay_floor or m.moe_atomic or self.prof != null or
+            self.fill != null or self.held != null or self.streams.count() != 0 or self.canonical) return;
+        const end = canonicalEnd(original, s.prompt_len, s.reuse.at, m.cfg.window) orelse return;
+        const sn: *Snap = @ptrCast(@alignCast(s.reuse.saved orelse return));
+        if (self.refusal(sn, s.prompt_len) != null or sn.at != s.reuse.at or keyOf(s) == null) return;
+        for (s.images) |img| if (@as(usize, img.at) + img.tokens > sn.at) return;
+        // A foreground request may move a prefix or evict a sibling. Idle
+        // work may only write into the released suffix of its own extent.
+        const size = std.mem.alignForward(usize, s.prompt_len + m.eng.round_rows + 2, model.chunk_rows);
+        const hi = sn.base + size;
+        if (hi > sn.end or hi > m.pool_cap) return;
+        for (self.snaps.items) |other| {
+            if (other != sn and !other.stale and other.base < hi and sn.base + sn.at < other.base + other.at) return;
+        }
+        if (s.isCancelled()) return;
+        self.canonical = true;
+        defer self.canonical = false;
+        defer releaseFn(ptr, s);
+        self.fillStart(s) catch |err| {
+            ended(err);
+            return err;
+        };
+        const f = &self.fill.?;
+        if (f.start != s.reuse.at or f.last_end != end) return error.KeptStateLost;
+        while (f.start < end) {
+            if (s.isCancelled()) return;
+            // Same shape and replay floor as a normal pass. Budget zero
+            // pauses both ranks after one chunk; never reach the head draw.
+            const n = m.passRows(f.start, f.len);
+            if (n == 0 or f.start + n > end or (f.start + n) % model.chunk_rows != 0) return error.BadChunk;
+            const done = self.fillChunks(0) catch |err| {
+                ended(err);
+                return err;
+            };
+            if (done) return error.BadChunk;
+        }
     }
 
     /// A slice of the stream's prompt pass: placement on the first call, then chunks for budget_ns (one at least).
@@ -1150,7 +1211,7 @@ pub const Lanes = struct {
 
     /// sf-disk's tier for a pass that begins or keeps now: none while a cut-in reads (the paused pass's stays).
     fn passDisk(self: *const Lanes) ?*disk_mod.Disk {
-        return if (self.held == null) self.disk else null;
+        return if (self.held == null and !self.canonical) self.disk else null;
     }
 
     /// The pass's placement, its kept state's restore and its first frames, up to its first chunk.
@@ -1393,10 +1454,10 @@ pub const Lanes = struct {
             f.head = try m.fillChunk(seq.items[0 .. f.start + n], f.start, n, f.replay, cf.pre_read);
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
-            if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
+            if (self.passDisk()) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
             const tail = m.adaptive & 8 != 0 and f.spans.len == 0 and f.start == model.tailEnd(f.replay);
             if (f.keyed) if (s.reuse.hook) |k| {
-                if (keepAt(f.start, len, f.replay, f.last_end, tail, s.reuse.marks))
+                if (if (self.canonical) f.start == f.last_end else keepAt(f.start, len, f.replay, f.last_end, tail, s.reuse.marks))
                     k.at(k.ptr, s, @intCast(f.start));
             };
             // Even a long slice budget must offer the host each turn boundary.
