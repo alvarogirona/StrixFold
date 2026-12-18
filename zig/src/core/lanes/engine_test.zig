@@ -40,10 +40,10 @@ fn run(cases: []const Case) ![][]u32 {
 }
 
 fn runWithBypass(cases: []const Case, bypass: ?u32) ![][]u32 {
-    return runWithGeometry(cases, bypass, false);
+    return runWithGeometry(cases, bypass, false, false);
 }
 
-fn runWithGeometry(cases: []const Case, bypass: ?u32, served: bool) ![][]u32 {
+fn runWithGeometry(cases: []const Case, bypass: ?u32, served: bool, adaptive: bool) ![][]u32 {
     var cfg = if (served) try servedModel() else try model();
     defer cfg.deinit(gpa);
     if (bypass) |at| {
@@ -54,6 +54,7 @@ fn runWithGeometry(cases: []const Case, bypass: ?u32, served: bool) ![][]u32 {
     defer target.deinit();
     var clock: fake.FixedClock = .{};
     var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    engine.rule.adaptive_shared = adaptive;
     defer engine.deinit();
     const streams = try gpa.alloc(sm.Stream, cases.len);
     defer gpa.free(streams);
@@ -188,15 +189,18 @@ test "draft bypass clears held rows and resumes when active selected load falls"
     }
 }
 
-test "draft bypass served geometry preserves eight mixed requests through unequal endings" {
+test "bypass and adaptive drafts preserve eight mixed requests through unequal endings" {
     for ([_]?Sampling{ null, .{ .seed = 17, .temperature = 0.7, .top_k = 0, .top_p = 0.95 } }) |sampling| {
         var cases: [8]Case = undefined;
         for (&cases, 0..) |*c, i| c.* = .{ .prompt = if (i % 2 == 0) &p1 else &p2, .sampling = sampling, .max_new = @intCast(3 + i * 9), .drafts = i != 3, .think_budget = if (i == 5) 9 else 0 };
-        const normal = try runWithGeometry(&cases, 0, true);
+        const normal = try runWithGeometry(&cases, 0, true, false);
         defer free(normal);
-        const bypassed = try runWithGeometry(&cases, 6, true);
+        const bypassed = try runWithGeometry(&cases, 6, true, false);
         defer free(bypassed);
         for (normal, bypassed) |a, b| try std.testing.expectEqualSlices(u32, a, b);
+        const adaptive = try runWithGeometry(&cases, 0, true, true);
+        defer free(adaptive);
+        for (normal, adaptive) |a, b| try std.testing.expectEqualSlices(u32, a, b);
     }
 }
 

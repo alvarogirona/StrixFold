@@ -42,6 +42,11 @@ pub const DraftRequest = struct {
     ranks: bool = false, // also keep each chained level's best tokens (alternatives(), for grafts)
 };
 
+/// A paused pair keeps both slots until resume or release. Only a fresh
+/// admission may decline the pair; no other admission can run in between.
+pub const PairMode = enum { whole, allow_pause, suffix };
+pub const PairResult = enum { retry, paused, done };
+
 pub const Backend = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -54,8 +59,7 @@ pub const Backend = struct {
         /// Park a paused prefill at a safe boundary, keeping its slot for a later prefill_slice.
         /// False leaves the current pass untouched. Release also accepts a parked stream.
         park_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!bool = null,
-        /// Two complete prompt passes, or false to retry both via ordinary admission.
-        prefill_pair: ?*const fn (ptr: *anyopaque, pair: [2]*Stream) anyerror!bool = null,
+        prefill_pair: ?*const fn (ptr: *anyopaque, pair: [2]*Stream, mode: PairMode) anyerror!PairResult = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.

@@ -18,6 +18,8 @@
 //! gather fits), TF_COLL_PROXY_CPU (6), TF_COLL_PROXY_STRIPE_KIB (0: every slot gather on the first cable; N: with
 //! TF_TP_STRIPE, a slot gather of at least N KiB is split, its second half moved over the second cable by a second
 //! proxy thread on TF_COLL_PROXY_CPU2, default 7), plus tcp_coll.zig's.
+//! TF_COLL_USB4_KIB (0: disabled): route decode gathers up to this total
+//! size over two checked USB4STREAM devices. All prompt traffic stays TCP.
 const std = @import("std");
 const builtin = @import("builtin");
 const gpu = @import("gpu");
@@ -28,6 +30,48 @@ const tcp_coll = @import("tcp_coll.zig");
 
 const c = std.c;
 pub const max_slots = 16;
+
+const Hybrid = struct {
+    usb: [2]wire.Wire,
+    max_bytes: usize,
+
+    fn eligible(site: u32, bytes: usize, limit: usize) bool {
+        if (bytes == 0 or bytes > limit) return false;
+        const phase = std.enums.fromInt(coll.Phase, site >> 16) orelse return false;
+        return switch (phase) {
+            .round_engram, .round_attn, .round_moe, .round_head, .round_head_amax, .round_head_cand,
+            .draft_attn, .draft_moe, .draft_markov => true,
+            else => false,
+        };
+    }
+
+    fn open(rank: u16, se: tcp_coll.Session, limit: usize, tcp: *wire.Wire) !Hybrid {
+        const devices = c.getenv("TF_COLL_USB4_DEVICES") orelse return error.BadSetting;
+        var iter = std.mem.splitScalar(u8, std.mem.span(devices), ',');
+        var indices: [2]u16 = undefined;
+        for (&indices) |*i| i.* = try std.fmt.parseInt(u16, iter.next() orelse return error.BadSetting, 10);
+        if (iter.next() != null or indices[0] == indices[1]) return error.BadSetting;
+        var h: Hybrid = .{ .max_bytes = limit, .usb = undefined };
+        var opened: usize = 0;
+        errdefer for (h.usb[0..opened]) |*w| w.close(std.time.ns_per_s);
+        for (&h.usb, indices, 0..) |*w, index, i| {
+            // Separate epochs catch transposed cables even for equal halves.
+            var epoch = se.epoch;
+            epoch[0] ^= @intCast(0xa0 + i);
+            w.* = try wire.Wire.openStreams(rank, &.{index}, epoch, se.settings.opt);
+            opened += 1;
+        }
+        // The driver allocates RX rings on open. Wait until both ranks have
+        // opened both links, then verify the mapping before staging any GPU work.
+        try tcp.exchange(0xffff0001, &.{}, &.{});
+        for (&h.usb) |*w| try w.exchange(0xffff0002, &.{}, &.{});
+        return h;
+    }
+
+    fn close(h: *Hybrid) void {
+        for (&h.usb) |*w| w.close(std.time.ns_per_s);
+    }
+};
 
 /// abi.h's tf_ds_coll_slot, field for field (checked below).
 pub const Slot = extern struct { ready: u64, done: u64, consumed: u64, bytes: u64, site: u64, pad: [3]u64 };
@@ -101,6 +145,7 @@ pub const Core = struct {
     exchanged: *std.atomic.Value(u64),
     second: ?*Second = null,
     stripe_min: u64 = std.math.maxInt(u64),
+    hybrid: ?*Hybrid = null,
     /// for the log lines: this rank, and an exchange longer than this is logged (0: never)
     rank: u32 = 0,
     warn_ns: u64 = 0,
@@ -133,10 +178,12 @@ pub const Core = struct {
             const base = slot * k.slot_bytes;
             const second = if (bytes >= k.stripe_min) k.second else null;
             const first = if (second != null) splitAt(bytes) else bytes;
-            if (second) |s| s.hand(q, site, base + first, bytes - first);
+            const use_usb = if (k.hybrid) |h| Hybrid.eligible(site, bytes, h.max_bytes) else false;
+            const active = if (use_usb) &k.hybrid.?.usb[0] else k.w;
+            if (second) |s| s.hand(q, site, base + first, bytes - first, if (use_usb) &k.hybrid.?.usb[1] else s.w);
             const t0 = wire.monotonicNs();
-            k.w.exchange(site, k.tx[base..][0..first], k.rx[base..][0..first]) catch |e| {
-                logExchange(k.w, k.rank, 1, q, site, first, t0, @errorName(e));
+            active.exchange(site, k.tx[base..][0..first], k.rx[base..][0..first]) catch |e| {
+                logExchange(active, k.rank, 1, q, site, first, t0, @errorName(e));
                 deviceGaveUp(k.shared, k.rank, q, k.nslot, "exchanging gather");
                 return k.fail(wireCode(e));
             };
@@ -150,7 +197,7 @@ pub const Core = struct {
                     std.atomic.spinLoopHint();
                 }
             }
-            if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) logExchange(k.w, k.rank, 1, q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
+            if (k.warn_ns > 0 and wire.monotonicNs() -| t0 > k.warn_ns) logExchange(active, k.rank, 1, q, site, bytes, t0, "done (this rank's coll.collect waited for it)");
             @atomicStore(u64, &k.shared.slot[slot].done, q, .release);
             _ = k.exchanged.fetchAdd(1, .monotonic);
             q += 1;
@@ -230,6 +277,7 @@ pub const Second = struct {
     off: usize = 0,
     len: usize = 0,
     site: u32 = 0,
+    active: *wire.Wire = undefined,
     /// the last gather whose second half has crossed both ways
     done: std.atomic.Value(u64) = .init(0),
     /// for the log lines (Core's)
@@ -237,7 +285,8 @@ pub const Second = struct {
     warn_ns: u64 = 0,
     nslot: u32 = 1,
 
-    fn hand(s: *Second, q: u64, site: u32, off: usize, len: usize) void {
+    fn hand(s: *Second, q: u64, site: u32, off: usize, len: usize, active: *wire.Wire) void {
+        s.active = active;
         s.off = off;
         s.len = len;
         s.site = site;
@@ -259,12 +308,12 @@ pub const Second = struct {
             }
             idle_since = 0;
             const t0 = wire.monotonicNs();
-            s.w.exchange(s.site, s.tx[s.off..][0..s.len], s.rx[s.off..][0..s.len]) catch |e| {
-                logExchange(s.w, s.rank, 2, q, s.site, s.len, t0, @errorName(e));
+            s.active.exchange(s.site, s.tx[s.off..][0..s.len], s.rx[s.off..][0..s.len]) catch |e| {
+                logExchange(s.active, s.rank, 2, q, s.site, s.len, t0, @errorName(e));
                 deviceGaveUp(s.shared, s.rank, q, s.nslot, "(second cable) exchanging gather");
                 return s.fail(wireCode(e));
             };
-            if (s.warn_ns > 0 and wire.monotonicNs() -| t0 > s.warn_ns) logExchange(s.w, s.rank, 2, q, s.site, s.len, t0, "done");
+            if (s.warn_ns > 0 and wire.monotonicNs() -| t0 > s.warn_ns) logExchange(s.active, s.rank, 2, q, s.site, s.len, t0, "done");
             s.done.store(q, .release);
             last = q;
         }
@@ -300,6 +349,7 @@ pub const TcpProxy = struct {
     second: Second = undefined,
     stripe_min: u64 = std.math.maxInt(u64),
     proxy_cpu2: i32 = -1,
+    hybrid: ?Hybrid = null,
     thread2: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
     /// the proxy's failure (wire.Error as State + 1), 0 while healthy
@@ -315,7 +365,13 @@ pub const TcpProxy = struct {
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
-        return .{ .staged = @atomicLoad(u64, &t.shared.seq, .acquire), .cable1 = t.w.seq, .cable2 = if (t.w2) |w2| w2.seq else 0, .host = t.host.w.seq };
+        var result: coll.Coll.Counts = .{ .staged = @atomicLoad(u64, &t.shared.seq, .acquire), .cable1 = t.w.seq, .cable2 = if (t.w2) |w2| w2.seq else 0, .host = t.host.w.seq };
+        if (t.hybrid) |*h| {
+            // Exclude the TCP rendezvous and the two stream probes.
+            result.cable1 = result.cable1 - 1 + (h.usb[0].seq - 1);
+            result.cable2 += h.usb[1].seq - 1;
+        }
+        return result;
     }
 
     fn check(ptr: *anyopaque) coll.Error!void {
@@ -352,6 +408,7 @@ pub const TcpProxy = struct {
         raiseAbort(t.shared);
         t.w.abort();
         if (t.w2) |*w2| w2.abort();
+        if (t.hybrid) |*h| for (&h.usb) |*w| w.abort();
         t.host.w.abort();
     }
 
@@ -376,6 +433,7 @@ pub const TcpProxy = struct {
             .exchanged = &t.exchanged,
             .second = if (t.w2 != null) &t.second else null,
             .stripe_min = t.stripe_min,
+            .hybrid = if (t.hybrid) |*h| h else null,
             .rank = t.rank,
             .warn_ns = t.host.gpu_warn_ns,
         };
@@ -460,10 +518,15 @@ pub const TcpProxy = struct {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         t.stop.store(1, .release);
         @atomicStore(u32, &t.shared.abort, 1, .release); // ends any device wait
+        if (t.hybrid) |*h| for (&h.usb) |*w| w.abort();
         t.w.close(std.time.ns_per_s);
         if (t.w2) |*w2| w2.close(std.time.ns_per_s);
         if (t.thread) |th| th.join();
         if (t.thread2) |th| th.join();
+        if (t.hybrid) |*h| {
+            std.log.info("hybrid gathers: usb4={d}/{d} tcp={d}/{d}", .{ h.usb[0].seq - 1, h.usb[1].seq - 1, t.w.seq - 1, t.w2.?.seq });
+            h.close();
+        }
         // kernels still queued see the abort word and return without touching the slab's data
         _ = t.d.api.hipDeviceSynchronize();
         t.slab.free();
@@ -492,9 +555,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const proxy_cpu: i32 = @intCast(try envU("TF_COLL_PROXY_CPU", 6));
     const proxy_cpu2: i32 = @intCast(try envU("TF_COLL_PROXY_CPU2", 7));
     const stripe_kib = try envU("TF_COLL_PROXY_STRIPE_KIB", 0);
-    var extra_buf: [128]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buf, "kind=proxy slots={d} slot_kib={d} proxy_stripe_kib={d}", .{ nslot, slot_kib, stripe_kib });
+    const usb_kib = try envU("TF_COLL_USB4_KIB", 0);
+    if (usb_kib > 512 or (usb_kib > 0 and stripe_kib == 0)) return error.BadSetting;
+    var usb_buf: [40]u8 = undefined;
+    const usb_id = if (usb_kib == 0) "" else try std.fmt.bufPrint(&usb_buf, " usb4_xxh3_v1_kib={d}", .{usb_kib});
+    var extra_buf: [160]u8 = undefined;
+    const extra = try std.fmt.bufPrint(&extra_buf, "kind=proxy slots={d} slot_kib={d} proxy_stripe_kib={d}{s}", .{ nslot, slot_kib, stripe_kib, usb_id });
     const se = try tcp_coll.handshake(fan, id, extra);
+    if (usb_kib > 0 and se.links != 2) return error.BadSetting;
     // the proxy's own links past tcp_host's data ports: thunderbolt0 (the control link's address), and with a stripe
     // size the session's second cable, its own wire for the second thread
     var w = try wire.Wire.open(@intCast(id.rank), se.addrs[0..1], se.settings.data_port + 8, se.epoch, se.settings.opt);
@@ -504,6 +572,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     else
         null;
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
+    var hybrid: ?Hybrid = if (usb_kib != 0) try Hybrid.open(@intCast(id.rank), se, usb_kib << 10, &w) else null;
+    errdefer if (hybrid) |*h| h.close();
     const host = try tcp_coll.openHost(gpa, d, id.rank, se, 0);
     errdefer host.coll_().vtable.close(host);
     try host.enableProgress(io, ctx);
@@ -535,6 +605,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .collect = collect,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
+        .hybrid = hybrid,
         .stripe_min = if (w2 != null) stripe_kib << 10 else std.math.maxInt(u64),
         .proxy_cpu2 = proxy_cpu2,
     };
@@ -547,6 +618,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         th.join();
     };
     t.thread = try std.Thread.spawn(.{}, TcpProxy.proxyLoop, .{t});
+    if (t.hybrid != null) std.log.info("hybrid proxy: checked USB4STREAM for decode gathers <= {d} KiB; TCP for larger gathers and prompt passes", .{usb_kib});
     if (t.w2 != null) {
         std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy threads on CPUs {d} and {d}, gathers of {d} KiB and more split over both cables; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu, proxy_cpu2, stripe_kib });
     } else {
@@ -595,7 +667,8 @@ const FakeGpu = struct {
             const tx = f.tx[slot * f.slot_bytes ..][0..bytes];
             for (tx, 0..) |*b, i| b.* = pattern(q, f.rank, i);
             f.shared.slot[slot].bytes = bytes;
-            f.shared.slot[slot].site = 7;
+            const phase: coll.Phase = if (q % 3 == 0) .prompt_attn else .round_attn;
+            f.shared.slot[slot].site = (@as(u32, @intFromEnum(phase)) << 16) | 7;
             @atomicStore(u64, &f.shared.slot[slot].ready, q, .release);
             if (qi >= f.hold_collect_from) continue;
             // collect
@@ -611,6 +684,7 @@ const FakeGpu = struct {
 };
 
 const Rank = struct {
+    hybrid: ?Hybrid = null,
     shared: Shared = std.mem.zeroes(Shared),
     tx: [4 * 32768]u8 = undefined,
     rx: [4 * 32768]u8 = undefined,
@@ -625,7 +699,7 @@ const Rank = struct {
     code2: u32 = 0,
 
     fn core(r: *Rank) Core {
-        return .{ .shared = &r.shared, .tx = &r.tx, .rx = &r.rx, .nslot = 4, .slot_bytes = 32768, .w = &r.w, .stop = &r.stop, .exchanged = &r.exchanged, .second = if (r.w2 != null) &r.second else null, .stripe_min = r.stripe_min };
+        return .{ .shared = &r.shared, .tx = &r.tx, .rx = &r.rx, .nslot = 4, .slot_bytes = 32768, .w = &r.w, .stop = &r.stop, .exchanged = &r.exchanged, .second = if (r.w2 != null) &r.second else null, .stripe_min = r.stripe_min, .hybrid = if (r.hybrid) |*h| h else null };
     }
 
     fn runCore(r: *Rank) void {
@@ -637,6 +711,7 @@ const Rank = struct {
     }
 
     fn close(r: *Rank) void {
+        if (r.hybrid) |*h| h.close();
         r.w.close(std.time.ns_per_s);
         if (r.w2) |*w2| w2.close(std.time.ns_per_s);
     }
@@ -671,20 +746,40 @@ fn rankPair(gpa: std.mem.Allocator, stripe_min: ?u64) ![2]*Rank {
 }
 
 test "the slab protocol moves every gather through reused slots and stops cleanly" {
-    try slabRun(null);
+    try slabRun(null, false);
 }
 
 test "split gathers (TF_COLL_PROXY_STRIPE_KIB): larger ones in two halves over two wires and threads, smaller ones whole" {
-    try slabRun(8192); // the fake gathers are 1,000 to 25,576 bytes: some split, some whole
+    try slabRun(8192, false); // the fake gathers are 1,000 to 25,576 bytes: some split, some whole
 }
 
-fn slabRun(stripe_min: ?u64) !void {
+test "hybrid routes whole and split decode gathers, not prompts or large decode gathers" {
+    const draft = @as(u32, @intFromEnum(coll.Phase.draft_markov)) << 16;
+    try testing.expect(Hybrid.eligible(draft, 1024, 1024));
+    try testing.expect(!Hybrid.eligible(draft, 1025, 1024));
+    try testing.expect(!Hybrid.eligible(0xffff0000, 1, 1024));
+    try slabRun(8192, true);
+}
+
+fn slabRun(stripe_min: ?u64, hybrid: bool) !void {
     const gpa = testing.allocator;
     const rk = try rankPair(gpa, stripe_min);
     defer for (rk) |r| {
         r.close();
         gpa.destroy(r);
     };
+    if (hybrid) {
+        var devices: [2][2]wire.Wire = undefined;
+        for (0..2) |i| {
+            var sv: [2]c.fd_t = undefined;
+            if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0, &sv) != 0) return error.SocketFailed;
+            for (rk, 0..) |r, j| {
+                devices[j][i] = wire.Wire.fromFds(@intCast(j), &.{sv[j]}, r.w.epoch, r.w.opt);
+                devices[j][i].stream = true;
+            }
+        }
+        for (rk, 0..) |r, j| r.hybrid = .{ .usb = devices[j], .max_bytes = 16384 };
+    }
     var g: [2]FakeGpu = undefined;
     for (&g, rk, 0..) |*f, r, i| f.* = .{ .shared = &r.shared, .tx = &r.tx, .rx = &r.rx, .nslot = 4, .slot_bytes = 32768, .rank = @intCast(i), .gathers = 2000 };
     var s: [2]?std.Thread = .{ null, null };
@@ -711,8 +806,22 @@ fn slabRun(stripe_min: ?u64) !void {
         var split: u64 = 0;
         for (1..2001) |q| split += @intFromBool(1000 + (q % 7) * 4096 >= m);
         try testing.expect(split > 0 and split < 2000);
-        try testing.expectEqual(split, rk[0].w2.?.seq);
-        try testing.expectEqual(split, rk[1].w2.?.seq);
+        for (rk) |r| {
+            var small: u64 = 0;
+            var small_split: u64 = 0;
+            if (r.hybrid) |*h| {
+                for (1..2001) |q| {
+                    const n = 1000 + (q % 7) * 4096;
+                    if (q % 3 == 0 or n > 16384) continue;
+                    small += 1;
+                    small_split += @intFromBool(n >= m);
+                }
+                try testing.expectEqual(small, h.usb[0].seq);
+                try testing.expectEqual(small_split, h.usb[1].seq);
+            }
+            try testing.expectEqual(2000 - small, r.w.seq);
+            try testing.expectEqual(split - small_split, r.w2.?.seq);
+        }
     }
 }
 

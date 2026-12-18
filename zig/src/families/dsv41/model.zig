@@ -68,8 +68,8 @@ pub fn tailEnd(replay: usize) usize {
 /// The version of lanes.zig's frames, rank 0 to rank 1 (the handshake compares it): 2 since fill_chunk carries rank 0's
 /// read-ahead plan; 3 since pass carries draft keys; 5 since a pass may pause; 6 fill_begin's pictures; 7 fill_resume;
 /// 8 since verify carries the round's head mode (TF_DS_HEAD_ARGMAX); 9 since it also carries the sampled round's
-/// candidate count; 10 adds a pair of independent final prompt chunks.
-pub const frame_protocol = 10;
+/// candidate count; 10 adds independent final prompt pairs; 11 names the pair phase.
+pub const frame_protocol = 11;
 
 /// The prompt chunk buffers' rows: one of chunk_rows, or two halves when chunks split (TF_DS_PREFILL_SPLIT).
 pub fn chunkCaps(split_min: usize) [2]usize {
@@ -259,6 +259,9 @@ pub const Model = struct {
     ring_view: []u64, // a filling stream's slot of them
     rd: round.Round,
     context_batch: bool = false,
+    pack_wide: bool = false,
+    pack_overlap: bool = false,
+    pack_yield: bool = false,
     graphs: ?round.Graphs = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
@@ -418,6 +421,11 @@ pub const Model = struct {
         m.split_min = if (std.c.getenv("TF_DS_PREFILL_SPLIT")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.adaptive = if (std.c.getenv("TF_DS_ADAPTIVE_PREFILL")) |v| std.fmt.parseInt(u4, std.mem.span(v), 10) catch return error.BadSetting else 0;
         m.context_batch = if (std.c.getenv("TF_DS_CONTEXT_BATCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.pack_wide = if (std.c.getenv("TF_DS_PACK_WIDE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        m.pack_overlap = if (std.c.getenv("TF_DS_PACK_OVERLAP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.pack_overlap and !m.pack_wide) return error.BadSetting;
+        m.pack_yield = if (std.c.getenv("TF_DS_PACK_YIELD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (m.pack_yield and !m.pack_overlap) return error.BadSetting;
         if (m.adaptive != 0 and (m.split_min != 256 or gpu.backend != .hip)) return error.BadSetting;
         // The fine grid and the experimental tail/split reshapers both
         // claim the same final block. Only combine it with Engram overlap.
@@ -881,6 +889,8 @@ pub const Model = struct {
         const tail_version = if (m.adaptive & 8 != 0) " tail=2" else "";
         const extra = if (m.adaptive == 0) "" else try std.fmt.bufPrint(ob[order.len..], " adaptive={d}{s}", .{ m.adaptive, tail_version });
         const batch = if (m.context_batch) try std.fmt.bufPrint(ob[order.len + extra.len ..], " context_batch=1", .{}) else "";
+        const wide_mode: u8 = if (m.pack_yield) 3 else if (m.pack_overlap) 2 else 1;
+        const wide = if (m.pack_wide) try std.fmt.bufPrint(ob[order.len + extra.len + batch.len ..], " wide_pack={d}", .{wide_mode}) else "";
         id.plan = try planText(buf, .{
             .drafts = o.drafts,
             .engram = m.cfg.engram_layers.slice().len > 0,
@@ -891,7 +901,7 @@ pub const Model = struct {
             .round_rows = o.round_rows,
             .replay_floor = prompt.replay_floor,
             .aux = m.aux_which.name(&nb),
-            .gather = ob[0 .. order.len + extra.len + batch.len],
+            .gather = ob[0 .. order.len + extra.len + batch.len + wide.len],
             .engram_rows = m.engram_rows,
             .deploy = launchId("TF_DS_DEPLOY"),
             .bundle = launchId("TF_DS_BUNDLE"),
@@ -1274,62 +1284,148 @@ pub const Model = struct {
         from: usize,
     };
 
-    // Neither request may need a split, checkpoint, disk write or second chunk.
+    // Neither request may need a checkpoint, disk write or second chunk.
     // Keep routed experts on the prompt path before and after the replay cut.
     pub fn packable(m: *const Model, from: usize, len: usize) bool {
         if (gpu.backend != .hip or m.world != 2 or m.split_min != 256 or m.ch2 == null or
             m.cfg.window != 128 or m.phase_timer or m.window_dir != null or from >= len) return false;
         const n = len - from;
-        if (n < 64 or n >= 512 or from % tail_rows != 0 or from % chunk_rows + n > chunk_rows) return false;
+        if (n < 64 or n > 1024 or from % tail_rows != 0 or from % chunk_rows + n > chunk_rows) return false;
+        if (n >= 512 and (!m.pack_wide or !m.split_zip or m.ptimer != null)) return false;
         if (m.adaptive & 3 != 0 or (m.adaptive & 8 != 0 and tailEnd(len -| m.cfg.window) > from)) return false;
         return from == 0 or n >= m.cfg.window;
     }
 
+    // Use fillChunk's own split for each sequence. Never pair a split
+    // prefix with an unsplit prompt: only the latter reaches the head.
+    pub fn pairSplits(rows: [2]usize) ?[2]usize {
+        var cuts: [2]usize = .{ 0, 0 };
+        for (rows, &cuts) |n, *s| {
+            if (n < 64 or n > 1024) return null;
+            if (n >= 512) s.* = splitAt(n, n - 128, 1024, 1024) orelse return null;
+        }
+        if ((cuts[0] == 0) != (cuts[1] == 0)) return null;
+        const first = cuts[0] + cuts[1];
+        if (first > 1024 or rows[0] + rows[1] - first > 1024) return null;
+        return cuts;
+    }
+
+    pub const PairPhase = enum(u8) { whole, prefix, suffix };
+
     /// Two independent prompt chunks. Only the routed expert pass shares rows;
     /// all recurrent state, compressor offsets, attention and draft rings stay local.
-    pub fn fillPair(m: *Model, inputs: [2]PackedInput) !void {
+    pub fn fillPair(m: *Model, inputs: [2]PackedInput, phase: PairPhase) !void {
         for (inputs) |p| if (p.slot >= m.streams) return error.BadSlot;
         if (m.slot_edits[inputs[0].slot] != m.slot_edits[inputs[1].slot]) return error.MixedVariant;
         try m.selectVariant(m.slot_edits[inputs[0].slot]);
-        const e = &m.eng;
-        const c = e.c;
         if (inputs[0].slot == inputs[1].slot) return error.BadSlot;
         for (inputs) |p| if (!m.packable(p.from, p.seq.len) or p.base > m.pool_cap or
             p.seq.len > m.pool_cap - p.base) return error.BadPackedRows;
         m.joinAhead();
+        const cuts = pairSplits(.{ inputs[0].seq.len - inputs[0].from, inputs[1].seq.len - inputs[1].from }) orelse return error.BadPackedRows;
+        if (phase != .whole and (!m.pack_yield or cuts[0] == 0)) return error.BadPackedRows;
+        // The prefix drains the final gather at replayCut. Only the slot's
+        // KV and rings survive; the suffix rebuilds all temporary views.
+        if (phase != .suffix and cuts[0] != 0) try m.pairPhase(inputs, cuts, true);
+        if (phase != .prefix) try m.pairPhase(inputs, cuts, false);
+    }
+
+    // Both split schedulers alternate A and B. Posting B completes A;
+    // only A's buffers may be consumed until B is retired in turn.
+    const PairZip = struct {
+        fn finish(en: *const prompt.Engine, p: *?coll.Coll.Pending) !void {
+            const q = p.* orelse return;
+            p.* = null;
+            try en.comm.gatherEnd(q, en.s);
+        }
+
+        fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
+            try finish(en, p);
+            p.* = try en.comm.gatherBegin(site, src, dst, count, dtype, en.s);
+        }
+    };
+
+    fn pairPhase(m: *Model, inputs: [2]PackedInput, cuts: [2]usize, prefix: bool) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const split = cuts[0] != 0;
+        const overlap = split and m.pack_overlap;
+        var pend: ?coll.Coll.Pending = null;
         const pair = [2]*prompt.Chunk{ &m.ch, &m.ch2.? };
         var views: [2]prompt.Caches = undefined;
         var shared: [2]prompt.Shared = .{ .{}, .{} };
         const positions = [2][]i64{ m.host_pos[0..1024], m.host_pos[1024..] };
-        for (inputs, pair, positions, &views) |p, ch, pos, *v| {
+        for (inputs, cuts, pair, positions, &views) |p, s, ch, pos, *v| {
             v.* = try m.caches.view(e, p.slot, p.base);
             ch.spans = &.{};
-            const ids = p.seq[p.from..];
+            const start = if (prefix) p.from else p.from + s;
+            const ids = if (prefix) p.seq[start..][0..s] else p.seq[start..];
             for (ids, 0..) |id, j| m.ids64[j] = id;
-            try prompt.begin(e, ch, m.ids64[0..ids.len], p.from, pos);
+            try prompt.begin(e, ch, m.ids64[0..ids.len], start, pos);
         }
         // Never consume another prompt's read-ahead based only on equal offsets.
         if (m.eh) |*eh| eh.ahead_ready = .{ false, false };
         const cut = c.layers / 2;
         for (0..c.layers) |li| {
-            for (inputs, pair, positions, &views, &shared) |p, ch, pos, *v, *sh| {
+            if (li == cut) {
+                for (inputs, pair, positions, &views, &shared) |p, ch, pos, *v, *sh| {
+                    const past = try prompt.replayCut(e, ch, v, sh, li, p.seq.len -| c.window, pos);
+                    try PairZip.finish(e, &pend);
+                    if (prefix and past) return error.SplitPastReplay;
+                    if (!prefix and !past) return error.NoPromptLogits;
+                }
+                if (prefix) return;
+            }
+            const has_engram = e.w.layers[li].engram_wkv != null;
+            var tq: [2]u64 = undefined;
+            if (overlap and has_engram) {
+                const eh = if (m.eh) |*x| x else return error.NoEngramTables;
+                inline for (0..2) |phase| {
+                    for (inputs, pair, &tq) |p, ch, *t| {
+                        if (phase == 0) {
+                            t.* = try prompt.engramRows(e, ch, eh, li, p.seq, true, true);
+                        } else try prompt.engramSum(e, ch, li);
+                        const x = prompt.engramXchg(e, ch, li, phase);
+                        try PairZip.next(e, &pend, .at(.prompt_engram, li), x.send, x.recv, x.count, x.dtype);
+                    }
+                }
+            }
+            for (inputs, pair, &views, &shared, &tq) |p, ch, *v, *sh, *t| {
                 const replay = p.seq.len -| c.window;
-                if (li == cut and !try prompt.replayCut(e, ch, v, sh, li, replay, pos)) return error.NoPromptLogits;
-                if (e.w.layers[li].engram_wkv != null)
-                    try m.applyEngram(ch, li, p.seq, m.halfEngram(p.from));
+                if (has_engram) {
+                    if (overlap) {
+                        try prompt.engramGate(e, ch, &m.eh.?, li, .halves, t);
+                    } else try m.applyEngram(ch, li, p.seq, if (split) prompt.engramHalves(e) else m.halfEngram(p.from));
+                }
                 try prompt.attnMixes(e, ch, li);
                 if (m.dr != null) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
                 const ring = m.rings[li] + p.slot * e.ringBytes();
                 try prompt.attention(e, ch, v, sh, li, ring, if (li >= cut) replay else 0, li == cut);
-                try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
-                try prompt.ffnMixes(e, ch, li);
+                if (overlap) {
+                    try PairZip.next(e, &pend, .at(.prompt_attn, li), ch.attnOut(e), ch.ga, ch.n * c.hidden, .f32);
+                } else {
+                    try prompt.gather(e, ch, ch.attnOut(e), ch.ga, .at(.prompt_attn, li));
+                    try prompt.ffnMixes(e, ch, li);
+                }
             }
-            try prompt.moePair(e, pair, li);
+            // Route A during B's attention transfer. Only the routed GEMM needs both.
             for (pair) |ch| {
-                try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
+                if (overlap) try prompt.ffnMixes(e, ch, li);
+                try prompt.routePrompt(e, ch, li);
+                try PairZip.finish(e, &pend);
+            }
+            try prompt.routedPair(e, pair, li);
+            if (!overlap) for (pair) |ch| try prompt.addShared(e, ch, li);
+            for (pair) |ch| {
+                if (overlap) {
+                    // A travels during B's shared expert, B during A's next layer.
+                    try prompt.addShared(e, ch, li);
+                    try PairZip.next(e, &pend, .at(.prompt_moe, li), ch.moeOut(e), ch.gm, ch.n * c.hidden, .f32);
+                } else try prompt.gather(e, ch, ch.moeOut(e), ch.gm, .at(.prompt_moe, li));
                 prompt.endLayer(ch);
             }
         }
+        try PairZip.finish(e, &pend);
         for (inputs, pair) |p, ch| {
             try prompt.head(e, ch);
             try m.absorbPrompt(ch, p.slot);
@@ -2319,6 +2415,49 @@ test "a launch identity is one plan token of at most 16 characters" {
     try std.testing.expectEqualStrings("dcaaee0c2178", Model.launchWord("dcaaee0c2178"));
     try std.testing.expectEqualStrings("243b984d1069b190", Model.launchWord("243b984d1069b190e762b3f9eaf12c90"));
     try std.testing.expectEqualStrings("abc", Model.launchWord("abc def"));
+}
+
+test "paired gather pipeline retires one transfer at a time and drains once" {
+    const Fake = struct {
+        active: bool = false,
+        ended: usize = 0,
+        fn start(ptr: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (f.active) return error.CollectiveFailed;
+            f.active = true;
+        }
+        fn stop(ptr: *anyopaque, _: gpu.Stream) coll.Error!void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (!f.active) return error.CollectiveFailed;
+            f.active = false;
+            f.ended += 1;
+        }
+        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    var f: Fake = .{};
+    const vt: coll.Coll.VTable = .{ .all_gather = Fake.start, .abort = Fake.abort, .close = Fake.close, .gather_begin = Fake.start, .gather_end = Fake.stop };
+    const comm: coll.Coll = .{ .ptr = &f, .vtable = &vt, .rank = 0, .world = 2, .capturable = false };
+    var e: prompt.Engine = undefined;
+    e.comm = &comm;
+    var p: ?coll.Coll.Pending = null;
+    for (0..4) |i| {
+        try Model.PairZip.next(&e, &p, .at(.prompt_attn, i), 0, 0, 512, .f32);
+        try std.testing.expect(f.active and f.ended == i);
+    }
+    try Model.PairZip.finish(&e, &p);
+    try Model.PairZip.finish(&e, &p);
+    try std.testing.expect(!f.active and f.ended == 4 and p == null);
+}
+
+test "paired split geometry fits each phase and preserves the replay boundary" {
+    try std.testing.expectEqual([2]usize{ 0, 0 }, Model.pairSplits(.{ 64, 511 }).?);
+    try std.testing.expect(Model.pairSplits(.{ 511, 512 }) == null);
+    try std.testing.expectEqual([2]usize{ 256, 256 }, Model.pairSplits(.{ 512, 767 }).?);
+    try std.testing.expectEqual([2]usize{ 384, 512 }, Model.pairSplits(.{ 896, 1024 }).?);
+    try std.testing.expect(Model.pairSplits(.{ 897, 1024 }) == null);
+    try std.testing.expectEqual([2]usize{ 512, 512 }, Model.pairSplits(.{ 1024, 1024 }).?);
+    try std.testing.expect(Model.pairSplits(.{ 1025, 512 }) == null);
 }
 
 test "the handshake names what orders a prompt chunk's gathers: split, zip, chunk rows, phase timer, frames" {

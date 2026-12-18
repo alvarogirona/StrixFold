@@ -223,6 +223,10 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     const p = r * slots;
     const nm: usize = if (p >= 48 * e) 128 else 64; // 128 rows a job when the experts average 48 rows or more
     const maxjobs = p / nm + e;
+    // Match exl3_pf.hip's compact job table. Odd K2 (1214) needs the full grid.
+    const buckets: u32 = 1 << 4 | 1 << 6 | 1 << 8 | 1 << 10 | 1 << 12;
+    const counts = if (e <= 512 and maxjobs <= 1000 and ex.gate_k2 != 0 and ex.down_k2 != 0 and
+        (masks[0] | masks[1]) & ~buckets == 0) ex.k2_counts else null;
     var plan: PfPlan = .{
         .args = .{
             .gate_ptr = ex.gate_ptr, .up_ptr = ex.up_ptr, .down_ptr = ex.down_ptr, .gate_k2 = ex.gate_k2, .up_k2 = ex.up_k2, .down_k2 = ex.down_k2,
@@ -238,13 +242,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
         if (masks[0] >> @intCast(k2) & 1 != 0) {
             if (plan.n_gu == plan.k2_gu.len) return null;
             plan.k2_gu[plan.n_gu] = @intCast(k2);
-            plan.gu_jobs[plan.n_gu] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs;
+            plan.gu_jobs[plan.n_gu] = if (counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[0][k2]) else maxjobs;
             plan.n_gu += 1;
         }
         if (masks[1] >> @intCast(k2) & 1 != 0) {
             if (plan.n_d == plan.k2_d.len) return null;
             plan.k2_d[plan.n_d] = @intCast(k2);
-            plan.d_jobs[plan.n_d] = if (ex.k2_counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs;
+            plan.d_jobs[plan.n_d] = if (counts) |cnts| pfK2JobsBound(maxjobs, p, r, nm, cnts[1][k2]) else maxjobs;
             plan.n_d += 1;
         }
     }
@@ -683,6 +687,11 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     const sz = Scratch.sizes(2048, 7, 5120, 1152, 385);
     try std.testing.expect(sz[12] >= 12 * plan.args.maxjobs and sz[13] == 8 * 1025 and sz[11] == 4 * 14336);
     try std.testing.expect(sz[3] >= 4 * 2048 * 7 * 5120);
+    ex.k2_counts = .{ @splat(1), @splat(1) };
+    ex.k2_masks.?[0] |= 1 << 5;
+    const mixed = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?;
+    try std.testing.expectEqual(@as(usize, mixed.args.maxjobs), mixed.gu_jobs[0]);
+    try std.testing.expectEqual(@as(usize, mixed.args.maxjobs), mixed.d_jobs[0]);
     // a 2D node's halves stay on exl3_experts2d
     ex.width = 640;
     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);

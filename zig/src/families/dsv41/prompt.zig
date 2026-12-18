@@ -1496,7 +1496,7 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// issues it, or aux.gate_logits from the fp16 weight as stored), the routing (the shared expert in every row's last
 /// slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
-    try moeRouting(e, ch, li);
+    try routePrompt(e, ch, li);
     const lay = e.w.layers[li];
     if (two2d(e)) |t| {
         if (lay.shared != null) return error.NotPortedYet;
@@ -1506,7 +1506,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     try addShared(e, ch, li);
 }
 
-fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
+pub fn routePrompt(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1560,18 +1560,18 @@ fn routedPrompt(e: *const Engine, ch: *Chunk, li: usize, n: usize, out: u64) !vo
     }
 }
 
-fn addShared(e: *const Engine, ch: *Chunk, li: usize) !void {
+pub fn addShared(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (e.w.layers[li].shared) |sh| try sharedExpert(e, ch, sh, ch.x, ch.n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, ch.moeOut(e), false);
 }
 
-/// Pack only the row-independent routed experts. Preserve the two gate and shared
-/// projection shapes (in particular the 128-row grouped/GEMM boundary).
-pub fn moePair(e: *const Engine, pair: [2]*Chunk, li: usize) !void {
+/// Between each chunk's routePrompt and addShared, pack only the routed
+/// experts. Preserve the 128-row gate and shared projection boundary.
+pub fn routedPair(e: *const Engine, pair: [2]*Chunk, li: usize) !void {
     const a, const b = pair;
     const n = a.n + b.n;
     if (n > a.cap or @min(a.n, b.n) < exl3_experts.exact_rows or two2d(e) != null)
         return error.BadPackedRows;
-    for (pair) |ch| try moeRouting(e, ch, li);
+
     const d = e.c.hidden;
     const sl = e.slots();
     try gpu.copyD2DAsync(e.d, e.s.handle, a.x + a.n * d * 2, b.x, b.n * d * 2);
@@ -1581,7 +1581,6 @@ pub fn moePair(e: *const Engine, pair: [2]*Chunk, li: usize) !void {
     try routedPrompt(e, a, li, n, a.pm);
     try gpu.copyD2DAsync(e.d, e.s.handle, a.moeOut(e), a.pm, a.n * d * 4);
     try gpu.copyD2DAsync(e.d, e.s.handle, b.moeOut(e), a.pm + a.n * d * 4, b.n * d * 4);
-    for (pair) |ch| try addShared(e, ch, li);
 }
 
 /// The unchanged full-chunk routing/GU/down path, exposing only the final independent-row combine.
@@ -1592,7 +1591,7 @@ pub fn moeTilePlan(e: *const Engine, ch: *Chunk, li: usize) ?exl3_experts.PfPlan
     return exl3_experts.pfPlan(e.w.layers[li].experts, ch.xs, ch.x, e.c.hidden, ch.pick, ch.wts, ch.moeOut(e), ch.n, e.c.swiglu_limit);
 }
 pub fn moeTilePrepare(e: *const Engine, ch: *Chunk, li: usize, plan: exl3_experts.PfPlan) !void {
-    try moeRouting(e, ch, li);
+    try routePrompt(e, ch, li);
     try exl3_experts.promptPfPrefix(&e.ex.pf.?, e.s, plan);
     if (pfHistOn()) try pfHist(e, ch, li, e.w.layers[li].experts.count);
 }

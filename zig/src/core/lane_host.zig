@@ -636,11 +636,13 @@ pub const LaneHost = struct {
             return true;
         };
         const backend = h.core.backend;
-        const ok = backend.vtable.prefill_pair.?(backend.ptr, .{ &jobs[0].stream, &jobs[1].stream }) catch |err| {
+        const streams = [2]*lanes.Stream{ &jobs[0].stream, &jobs[1].stream };
+        const pause = h.core.activeCount() > 0;
+        const result = backend.vtable.prefill_pair.?(backend.ptr, streams, if (pause) .allow_pause else .whole) catch |err| {
             for (jobs) |j| _ = h.drop(j, h.words(err));
             return true;
         };
-        if (!ok) {
+        if (result == .retry) {
             // Return both borrows before the next ordinary lookup can evict one.
             _ = h.putBack(jobs[1]);
             const first = jobs[0];
@@ -652,6 +654,33 @@ pub const LaneHost = struct {
             return h.admit(first, h.sliceNs());
         }
         for (jobs) |job| job.reported();
+        if (result == .paused) {
+            // Both slots are reserved, but neither stream is live. Do not
+            // start another admission or let cancellation free the pair here.
+            if (!pause) {
+                h.failAll("unexpected packed pause");
+                return false;
+            }
+            h.decodeRound() catch |err| {
+                h.failAll(@errorName(err));
+                return false;
+            };
+            if (streams[0].isCancelled() and streams[1].isCancelled()) {
+                for (jobs) |job| {
+                    h.core.discard(&job.stream);
+                    _ = h.cancel(job);
+                }
+                return false;
+            }
+            const resumed = backend.vtable.prefill_pair.?(backend.ptr, streams, .suffix) catch |err| {
+                for (jobs) |j| _ = h.drop(j, h.words(err));
+                return true;
+            };
+            if (resumed != .done) {
+                for (jobs) |j| _ = h.drop(j, "incomplete packed resume");
+                return true;
+            }
+        }
         for (jobs) |job| {
             h.core.enter(&job.stream) catch |err| {
                 _ = h.failedPass(job, err);
@@ -928,6 +957,23 @@ pub const LaneHost = struct {
         };
     }
 
+    fn decodeRound(h: *LaneHost) !void {
+        h.holdTower();
+        try h.core.step();
+        if (h.finish_until != null) h.finish_rounds +|= 1;
+        var i: usize = 0;
+        while (i < h.admitted.items.len) {
+            const job = h.admitted.items[i];
+            // A paused ordinary pass or pair has no first token yet.
+            if (job.prefilled != null and h.deliver(job)) {
+                h.lock();
+                _ = h.admitted.orderedRemove(i);
+                h.unlock();
+            } else i += 1;
+        }
+        h.sliceTower();
+    }
+
     fn run(h: *LaneHost) void {
         // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
         var rounds: u32 = 0;
@@ -961,8 +1007,7 @@ pub const LaneHost = struct {
             h.unlock();
             var stepped = false;
             if (h.core.activeCount() > 0) {
-                h.holdTower();
-                h.core.step() catch |e| {
+                h.decodeRound() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };

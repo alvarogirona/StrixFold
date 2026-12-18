@@ -192,6 +192,8 @@ const Host = struct {
         if (getenv("TF_DS_DRAFT_BYPASS_AT")) |v| try h.cfg.setDraftBypassAt(try std.fmt.parseInt(u32, v, 10));
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
+        if (getenv("TF_DS_ADAPTIVE_DRAFT")) |v| h.core.rule.adaptive_shared =
+            h.cfg.draft_streams and !h.cfg.head_trees and std.mem.eql(u8, v, "1");
         errdefer h.core.deinit();
         // TF_FILL_SLICE_MS=N: a prompt pass reads N ms of chunks between the decoding streams' rounds (0: whole passes)
         var served = info;
@@ -256,9 +258,9 @@ const Host = struct {
                 }
             }.f else null,
             .prefill_pair = if (v.prefill_pair != null) struct {
-                fn f(p: *anyopaque, pair: [2]*lanes.Stream) anyerror!bool {
+                fn f(p: *anyopaque, pair: [2]*lanes.Stream, mode: lanes.backend.PairMode) anyerror!lanes.backend.PairResult {
                     const x = bind(p);
-                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair);
+                    return x.inner.vtable.prefill_pair.?(x.inner.ptr, pair, mode);
                 }
             }.f else null,
             .first = struct {
