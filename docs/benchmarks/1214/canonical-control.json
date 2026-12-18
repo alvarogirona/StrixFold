@@ -1,0 +1,74 @@
+[
+  {
+    "model": "dsv41",
+    "turn": 0,
+    "rows": 4064,
+    "cached": 0,
+    "sha": "165defa9d0b4",
+    "ttft": 2.754784247,
+    "prefill": 2.75471078
+  },
+  {
+    "model": "dsv41",
+    "turn": 1,
+    "rows": 4268,
+    "cached": 2048,
+    "sha": "fdd3ed59f4ec",
+    "ttft": 1.672582106,
+    "prefill": 1.672439211
+  },
+  {
+    "model": "dsv41",
+    "turn": 0,
+    "rows": 10208,
+    "cached": 0,
+    "sha": "f34cc0617373",
+    "ttft": 6.510762815,
+    "prefill": 6.510685088
+  },
+  {
+    "model": "dsv41",
+    "turn": 1,
+    "rows": 10412,
+    "cached": 9728,
+    "sha": "cbf04016a788",
+    "ttft": 0.944584617,
+    "prefill": 0.944263369
+  },
+  {
+    "model": "deepseek-v4.1-flash-1214-uncensored",
+    "turn": 0,
+    "rows": 4064,
+    "cached": 0,
+    "sha": "cfc39072a42b",
+    "ttft": 2.4049727,
+    "prefill": 2.404884263
+  },
+  {
+    "model": "deepseek-v4.1-flash-1214-uncensored",
+    "turn": 1,
+    "rows": 4268,
+    "cached": 2048,
+    "sha": "544779a14e60",
+    "ttft": 1.696522577,
+    "prefill": 1.696312525
+  },
+  {
+    "model": "deepseek-v4.1-flash-1214-uncensored",
+    "turn": 0,
+    "rows": 10208,
+    "cached": 0,
+    "sha": "f77c06e9d6ca",
+    "ttft": 6.39478476,
+    "prefill": 6.394667105
+  },
+  {
+    "model": "deepseek-v4.1-flash-1214-uncensored",
+    "turn": 1,
+    "rows": 10412,
+    "cached": 9728,
+    "sha": "0272581265ae",
+    "ttft": 0.969390576,
+    "prefill": 0.969162075
+  }
+]

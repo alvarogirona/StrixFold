@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 1214: two-host experiments
 
-December 15-17, 2026. Two Strix Halo gfx1151 hosts, tensor parallelism
+December 15-18, 2026. Two Strix Halo gfx1151 hosts, tensor parallelism
 across two USB4 IP links, MTU 1500 on both, HIP and the
 [Mia 1214 EXL3 pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw).
 The fork starts at [Shoestring-dev/StrixFold 89dd6b71](https://github.com/Shoestring-dev/StrixFold/commit/89dd6b71).
@@ -30,6 +30,90 @@ tokens per second was not always the best for the longest pause.
   sampling, build and slot budgets vary between sections. Compare columns
   within a row, not peaks across tables. Matching digests establish parity on
   the sampled inputs, not accuracy or isolation in general.
+
+## Idle canonical replay and grouped decode
+
+December 18, build `5312a854` on both hosts. Both switches default off.
+The control used the **same binary** with both off, including the duplicate
+round-accounting fix. Each trial started a new server and empty cache with
+10 slots, 526336 context, pool 5263360, graphs, drafting, packed admission,
+adaptive prefill 12, replay floor, shared overlap and HIPBLASLt 1251.
+
+### Background canonical prefill
+
+`TF_DS_CANONICAL_PREFILL=1` on the head replays the latest eligible finished
+turn only when idle. It uses prompt kernels, not decode KV. A foreground
+arrival stops further work at a chunk boundary, not mid-kernel. A chunk
+already running can delay admission. Work is capped at 8192 fresh rows;
+the target must be a full 2048 boundary past the prompt, outside the replay
+window. Requires `TF_DS_REPLAY_FLOOR=1`, deterministic prefill (no atomic
+MoE), a live in-place checkpoint covering all images, and spare cache budget.
+No speculative disk checkpoint or new image encoding. Look for
+`canonical prefill: saved` in the head log. The next request must reuse
+the exact token prefix, image digests and variant for a hit.
+
+The test generated 192 tokens, waited four seconds, then appended the exact
+returned IDs and 12 more prompt tokens for a 48-token continuation. One
+sample per cell. All eight full prompt-logit SHA-256 values and generated
+token digests matched, including the four continuations.
+
+| Variant | Follow-up rows | Cached off / on | TTFT off / on (s) |
+|---|---:|---:|---:|
+| Standard | 4268 | 2048 / 4096 | 1.673 / 0.532 |
+| Standard | 10412 | 9728 / 10240 | 0.945 / 0.534 |
+| Edited | 4268 | 2048 / 4096 | 1.697 / 0.541 |
+| Edited | 10412 | 9728 / 10240 | 0.969 / 0.541 |
+
+This shifts work into an idle gap. It does not reduce total computation or
+predict the hit rate for re-rendered chat histories, images, immediate
+follow-ups or a continuously busy server. Arrival cancellation and image
+seal isolation have a host test; the GPU parity cases above are text.
+
+### Fused grouped MoE
+
+The default already groups experts. `TF_DS_GROUPED_MOE=1` on **both**
+HIP ranks dispatches the kit's persistent fused gate/up and down tasks
+after decode preparation. Leave `TF_DS_ORDERED_EXPERTS=0`: the fused path
+requires per-expert publication. 2D and missing specializations use
+separate launches. Rebuild the HIP kit together with the binaries.
+
+Median of three sampled 128-token bursts per level after one 32-token
+warmup per level. Small independent prompts, fixed seeds, 54/54 generated
+token digests matched. Each column pair is separate launches / fused.
+
+| Agents | Aggregate decode tok/s | Wall tok/s | Median p95 gap (ms) |
+|---:|---:|---:|---:|
+| 1 | 46.83 / 47.79 | 42.69 / 43.44 | 74 / 72 |
+| 7 | 72.64 / 72.54 | 71.54 / 71.47 | 302 / 217 |
+| 10 | 77.11 / 78.71 | 76.41 / 78.00 | 417 / 415 |
+
+At seven agents the median decode difference was -0.15%; at one and ten
+it was about +2%. The first measured burst often ran slower than the next
+two. These sequential runs do not establish a general speedup. Keep fusion
+opt-in pending longer, interleaved tests. Neither experiment measured the
+two switches together.
+
+### Reproduction
+
+On fresh isolated servers, set `TF_DS_LOGITS_SHA=1` on the head. Run the
+following for the control, repeat the agent commands with only fusion on
+(changing the output filenames), and repeat the canonical command with
+only replay on (adding `--warm` and changing the output filename).
+
+```bash
+python3 tools/bench_agents.py --levels 1 7 10 --tokens 32 --modes sampled --reps 1 --out prime.jsonl
+python3 tools/bench_agents.py --levels 1 7 10 --tokens 128 --modes sampled --reps 3 --out control.jsonl
+python3 tools/check_canonical.py --edited deepseek-v4.1-flash-1214-uncensored --out control.json
+```
+
+Archived [control](benchmarks/1214/agents-grouped-control.jsonl) and
+[fused](benchmarks/1214/agents-grouped-fused.jsonl) measurements include
+the token digests. Verify the archived replay results offline:
+
+```bash
+d=docs/benchmarks/1214
+python3 tools/check_canonical.py --compare "$d"/canonical-{control.json,control-logits.jsonl,idle.json,idle-logits.jsonl}
+```
 
 ## Expert kernels and cold prefill
 
