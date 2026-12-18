@@ -12,6 +12,31 @@ site-specific launchers and compiled binaries are not included.
 | [Benchmark records](docs/benchmarks/1214/)
 | [Upstream build guide](tools/dsv41-hip/BUILD_AND_RUN.md)
 
+## Serve standard and uncensored DeepSeek simultaneously
+
+**One loaded checkpoint, two OpenAI-compatible model IDs.** Different
+clients can use both variants concurrently on the same pair of Strix Halo
+hosts. Select the variant with the request's `model` field. Switching routes
+does not unload the model or require a second copy of the full checkpoint.
+
+| Model ID in our deployment | Variant |
+|---|---|
+| `deepseek-v4.1-flash-1214` | Standard, unmodified base |
+| `deepseek-v4.1-flash-1214-uncensored` | Base with the uncensored rank-2 edit applied at 62 projections |
+
+Both routes share **10 concurrent chat slots** and one KV memory pool.
+Cache keys are separate per variant. The scheduler groups decode work by
+variant, so concurrent chats do not mix weights within a batch.
+
+To enable both routes on HIP, register the standard ID with `--alias` on
+the server. On **both ranks**, set `TF_DS_EDIT` to the matching edit file,
+`TF_DS_EDIT_SHA256` to its SHA-256 digest and `TF_DS_EDIT_MODEL` to the
+uncensored ID. The edit file is not bundled.
+
+In the [dual-route benchmark](docs/EXPERIMENTS-1214.md#dual-model-routes)
+on build `441f0282`, five standard and five uncensored chats together
+achieved **63.0 aggregate tokens/s**, versus 68.8 for ten standard chats.
+
 ## What changed for 1214
 
 | Area | Applied changes | Selected commits |
