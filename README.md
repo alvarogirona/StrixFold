@@ -1,7 +1,9 @@
 # StrixFold: DeepSeek V4.1 Flash 1214 on two Strix Halo hosts
 
 This is a downstream fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold)
-based on `89dd6b71`. The serving branch is **`serve-1214-variants`**. It targets the
+originally based on `89dd6b71`. **`main`** integrates upstream through
+`cb56a79a` with the serving patches and experimental branches. The deployed
+snapshot is **`serve-1214-variants`** at `30ca4567`. It targets the
 [Mia 1214 EXL3 2.9 bpw pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
 on two gfx1151 hosts connected by two USB4 networking links. Weights, edit tensors,
 site-specific launchers and compiled binaries are not included.
@@ -26,7 +28,7 @@ usable positions per chat including output, sharing a pool of 5,263,360 position
 This does not reserve ten 1M windows. Both ranks must use a matching build and kit.
 See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefill-and-retry).
 
-> **Before serving multiple users:** this branch predates the
+> **Before serving multiple users:** the deployed snapshot predates the
 > [upstream replay-floor change](https://github.com/Shoestring-dev/StrixFold/commit/ddfca19c98fb4ccb6e5048528613f5dd6c9b0b5c).
 > Set `REPLAY_FLOOR=1` in the HIP launcher config or `TF_DS_REPLAY_FLOOR=1`
 > on both ranks when launching directly. With it off, a short final chunk
@@ -41,7 +43,8 @@ See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefi
 | 10 cached agents, shorter histories | Control vs. short packing + fair admission | Longest stream gap 8.17 to 1.54 s; slowest first token 8.75 to 9.60 s |
 | 10 SparkDash prose streams | Same admission comparison | 82.8 to 83.8 aggregate decode tokens/s |
 
-These are **different experiments**, not cumulative speedups. The 32K
+These are **different experiments**, not cumulative speedups or GPU
+measurements of the new integrated main. The 32K
 checkpoints and long-prompt rotation passed host tests; their GPU performance
 and output parity have not yet been measured. Wider packing, adaptive draft
 offers and hybrid USB4STREAM transport remain experimental.
@@ -55,7 +58,7 @@ offers and hybrid USB4STREAM transport remain experimental.
 | `serve-1214-hybrid` | Isolated USB4STREAM/TCP transport trial |
 | `local-1214` | Experimental integration, including wider packing, overlap and yielding |
 | `hip-k2-5` | Standalone expert-kernel patch for review |
-| `main` | Upstream line, not the serving build |
+| `main` | Integrated upstream and downstream patches, including cached follow-up admission and persistent vision embeddings |
 
 Selected decode changes come from [StrixFold PR #96](https://github.com/Shoestring-dev/StrixFold/pull/96).
 The rank-k edit support builds on [dryob's work](https://github.com/dryob/StrixFold/commit/4dfe8ff50f756012ab2531ddee4ad56c270ec443).
