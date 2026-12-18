@@ -1012,17 +1012,6 @@ pub const LaneHost = struct {
                     continue;
                 };
                 stepped = true;
-                if (h.finish_until != null) h.finish_rounds +|= 1;
-                var i: usize = 0;
-                while (i < h.admitted.items.len) {
-                    const job = h.admitted.items[i];
-                    if (job != h.filling and job != h.parked and h.deliver(job)) {
-                        h.lock();
-                        _ = h.admitted.orderedRemove(i);
-                        h.unlock();
-                    } else i += 1;
-                }
-                h.sliceTower();
             }
             // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does.
             // Increase the number of shared rounds under load, bounded so the prompt keeps progressing.
