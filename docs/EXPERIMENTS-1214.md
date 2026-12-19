@@ -69,6 +69,19 @@ predict the hit rate for re-rendered chat histories, images, immediate
 follow-ups or a continuously busy server. Arrival cancellation and image
 seal isolation have a host test; the GPU parity cases above are text.
 
+### Replay between decode rounds
+
+After the idle-only trial, `2ee31bb2` adds `TF_DS_CANONICAL_ACTIVE=1`
+on top of `TF_DS_CANONICAL_PREFILL=1` on the head. It allows one normal
+512-row hop from a fine checkpoint to a full boundary after at least 32
+decode rounds, with one or two active streams, a free lane and no queued
+work, cancellation or suspended prompt. Larger hops or a live overlap wait
+for idle unless replaced by another completed turn. The same cache and
+image guards apply. This is time sharing, not asynchronous GPU execution:
+a request arriving mid-chunk may wait for that chunk. Check for
+`decoding=1` or `decoding=2` on the save line. The idle measurements above
+do not measure this mode.
+
 ### Fused grouped MoE
 
 The default already groups experts. `TF_DS_GROUPED_MOE=1` on **both**
