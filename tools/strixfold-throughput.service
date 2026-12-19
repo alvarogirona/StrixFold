@@ -1,0 +1,12 @@
+[Unit]
+Description=Sample local StrixFold throughput counters
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/lib/strixfold/throughput.py --collect
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
