@@ -1007,8 +1007,11 @@ pub const Lanes = struct {
         const self = of(ptr);
         const m = self.m;
         if (gpu.backend != .hip or !@import("prompt.zig").replay_floor or m.moe_atomic or self.prof != null or
-            self.fill != null or self.held != null or self.streams.count() != 0 or self.canonical) return;
+            self.fill != null or self.held != null or self.canonical) return;
         const end = canonicalEnd(original, s.prompt_len, s.reuse.at, m.cfg.window) orelse return;
+        // Never subdivide a canonical chunk. Only a fine checkpoint one
+        // short hop from the next full boundary may run alongside decode.
+        if (self.streams.count() != 0 and end - s.reuse.at > model.tail_rows) return error.ReplayNeedsIdle;
         const sn: *Snap = @ptrCast(@alignCast(s.reuse.saved orelse return));
         if (self.refusal(sn, s.prompt_len) != null or sn.at != s.reuse.at or keyOf(s) == null) return;
         for (s.images) |img| if (@as(usize, img.at) + img.tokens > sn.at) return;
@@ -1017,6 +1020,10 @@ pub const Lanes = struct {
         const size = std.mem.alignForward(usize, s.prompt_len + m.eng.round_rows + 2, model.chunk_rows);
         const hi = sn.base + size;
         if (hi > sn.end or hi > m.pool_cap) return;
+        var live = self.streams.valueIterator();
+        while (live.next()) |lane| {
+            if (lane.base < hi and sn.base < lane.end) return error.ReplayNeedsIdle;
+        }
         for (self.snaps.items) |other| {
             if (other != sn and !other.stale and other.base < hi and sn.base + sn.at < other.base + other.at) return;
         }

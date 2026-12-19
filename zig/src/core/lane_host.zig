@@ -60,6 +60,7 @@ pub const LaneHost = struct {
     admit_budget_ns: u64 = 0, // zero preserves drain-all admission
     pack_prompts: bool = false,
     canonical_prefill: bool = false,
+    canonical_active: bool = false,
     pending: ?Replay = null,
     finish_rounds: u32 = 0,
     filling: ?*Job = null, // current sliced prompt, including while a short text request cuts in
@@ -93,7 +94,12 @@ pub const LaneHost = struct {
             const h = self(ctx);
             h.lock();
             defer h.unlock();
-            return h.closing or h.queued.items.len != 0 or h.cancels.items.len != 0 or h.admitted.items.len != 0;
+            return h.closing or h.queued.items.len != 0 or h.cancels.items.len != 0;
+        }
+
+        fn eligible(active: usize, admitted: usize, slots: usize, enabled: bool, rounds: usize) bool {
+            if (active != admitted) return false;
+            return active == 0 or (enabled and active < slots and active <= 2 and rounds >= 32);
         }
 
         fn fits(store: *pc.Store, at: u32) bool {
@@ -109,7 +115,7 @@ pub const LaneHost = struct {
             defer h.cache_lock.unlock(h.io);
             const ids = if (s.cache_key.len != 0) s.cache_key else s.prompt();
             if (fits(store, at) and store.keepSealed(ids, s.cache_spans, at, s, &.{}))
-                std.log.info("canonical prefill: saved {d} from {d} ({d} images, edited={})", .{ at, s.cached, s.images.len, s.edited });
+                std.log.info("canonical prefill: saved {d} from {d} ({d} images, edited={}, decoding={d})", .{ at, s.cached, s.images.len, s.edited, h.admitted.items.len });
         }
 
         fn run(r: *Replay, h: *LaneHost) !void {
@@ -142,7 +148,13 @@ pub const LaneHost = struct {
             s.context = r.context;
             r.context = .empty;
             defer s.deinit(a);
-            try replay(be.ptr, &s, r.original);
+            replay(be.ptr, &s, r.original) catch |err| {
+                if (err == error.ReplayNeedsIdle) {
+                    r.context = s.context;
+                    s.context = .empty;
+                }
+                return err;
+            };
         }
     };
 
@@ -1058,6 +1070,8 @@ pub const LaneHost = struct {
     }
 
     fn run(h: *LaneHost) void {
+        var since_replay: usize = 0;
+        var idle_only = false;
         // decode rounds run since the paused pass's last slice: it reads its next one once fill_rounds decoded
         var rounds: u32 = 0;
         while (true) {
@@ -1081,16 +1095,28 @@ pub const LaneHost = struct {
                 h.closeAll();
                 continue;
             }
-            if (h.core.activeCount() == 0 and h.filling == null and h.parked == null) {
-                if (h.pending != null and h.queued.items.len == 0 and h.admitted.items.len == 0 and h.cancels.items.len == 0) {
-                    var work = h.pending.?;
-                    h.pending = null;
-                    h.unlock();
-                    defer work.deinit(h.gpa);
-                    work.run(h) catch |err| if (err != error.Cancelled)
-                        std.log.warn("canonical prefill skipped: {s}", .{@errorName(err)});
-                    continue;
-                }
+            const active = h.core.activeCount();
+            if (h.pending != null and h.filling == null and h.parked == null and
+                h.queued.items.len == 0 and h.cancels.items.len == 0 and
+                Replay.eligible(active, h.admitted.items.len, h.info_.lanes, h.canonical_active and !idle_only, since_replay))
+            {
+                var work = h.pending.?;
+                h.pending = null;
+                h.unlock();
+                since_replay = 0;
+                idle_only = false;
+                work.run(h) catch |err| {
+                    if (err == error.ReplayNeedsIdle and active != 0) {
+                        h.pending = work;
+                        idle_only = true;
+                        continue;
+                    }
+                    if (err != error.Cancelled) std.log.warn("canonical prefill skipped: {s}", .{@errorName(err)});
+                };
+                work.deinit(h.gpa);
+                continue;
+            }
+            if (active == 0 and h.filling == null and h.parked == null) {
                 if (h.cancels.items.len == 0 and (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes))
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
                 h.unlock();
@@ -1099,11 +1125,14 @@ pub const LaneHost = struct {
             h.unlock();
             var stepped = false;
             if (h.core.activeCount() > 0) {
+                const before = h.admitted.items.len;
                 h.decodeRound() catch |e| {
                     h.failAll(@errorName(e));
                     continue;
                 };
                 stepped = true;
+                since_replay +|= 1;
+                if (h.admitted.items.len < before) idle_only = false;
             }
             // the paused pass's next slice: after fill_rounds rounds that decoded, or at once when none does.
             // Increase the number of shared rounds under load, bounded so the prompt keeps progressing.
@@ -1157,6 +1186,17 @@ pub const LaneHost = struct {
         for (queued.items) |job| h.finish(job, .cancelled, "");
     }
 };
+
+test "active replay respects spare lanes, cooldown and admission" {
+    const eligible = LaneHost.Replay.eligible;
+    try std.testing.expect(eligible(0, 0, 1, false, 0));
+    try std.testing.expect(eligible(2, 2, 10, true, 32));
+    try std.testing.expect(!eligible(2, 2, 10, false, 32));
+    try std.testing.expect(!eligible(2, 2, 10, true, 31));
+    try std.testing.expect(!eligible(2, 2, 2, true, 32));
+    try std.testing.expect(!eligible(1, 2, 10, true, 32));
+    try std.testing.expect(!eligible(3, 3, 10, true, 32));
+}
 
 test "canonical replay seals image and variant ids, yields to arrivals, never evicts or counts a hit" {
     const gpa = std.testing.allocator;

@@ -220,6 +220,7 @@ const Host = struct {
         if (getenv("TF_FILL_ADMIT_MS")) |v| h.host.admit_budget_ns = @as(u64, try std.fmt.parseInt(u32, v, 10)) * std.time.ns_per_ms;
         if (getenv("TF_DS_PACK")) |v| h.host.pack_prompts = std.mem.eql(u8, v, "1");
         if (getenv("TF_DS_CANONICAL_PREFILL")) |v| h.host.canonical_prefill = std.mem.eql(u8, v, "1");
+        if (getenv("TF_DS_CANONICAL_ACTIVE")) |v| h.host.canonical_active = std.mem.eql(u8, v, "1");
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         h.host.failed = failed;

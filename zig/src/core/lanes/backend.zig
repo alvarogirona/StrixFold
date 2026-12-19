@@ -56,7 +56,8 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// prefill in slices (the first call places it): chunks for up to budget_ns, true once the prompt is in.
         prefill_slice: ?*const fn (ptr: *anyopaque, s: *Stream, budget_ns: u64) anyerror!bool = null,
-        /// Idle-only replay of a completed turn. The backend owns placement and
+        /// Opportunistic replay; return ReplayNeedsIdle before placement to defer.
+        /// The backend owns placement and
         /// cleanup; never sample, and yield at a chunk boundary on cancellation.
         canonical_prefill: ?*const fn (ptr: *anyopaque, s: *Stream, original: usize) anyerror!void = null,
         /// Park a paused prefill at a safe boundary, keeping its slot for a later prefill_slice.
