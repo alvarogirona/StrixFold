@@ -3,7 +3,7 @@
 This is a downstream fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold)
 originally based on `89dd6b71`. **`main`** integrates upstream through
 `cb56a79a` with the serving patches and experimental branches. The deployed
-snapshot is **`serve-1214-variants`** at `30ca4567`. It targets the
+runtime is **`2ee31bb2`**, included in main. It targets the
 [Mia 1214 EXL3 2.9 bpw pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
 on two gfx1151 hosts connected by two USB4 networking links. Weights, edit tensors,
 site-specific launchers and compiled binaries are not included.
@@ -47,13 +47,15 @@ achieved **63.0 aggregate tokens/s**, versus 68.8 for ten standard chats.
 | Concurrent agents | Context-aware decode widths, 512-token RAM tails with corrected replay, a soft admission budget and short text pairs sharing routed MoE work | `e492780d`, `69e63d84`, `37eeca12`, `3ba97df8` |
 | API | SSE keepalives, incremental DSML tool arguments including after reasoning, standard and edited model IDs sharing one distributed model | `dd5f3bc8`, `4afa9481`, `441f0282` |
 | Long prompts | Resumable KV states every 32,768 tokens; rotate two unfinished text or image prefills while preserving each slot | `756506a7`, `b62d1fca` |
+| Follow-up turns | Replay committed replies through prompt kernels when idle or between light decode rounds; preserve variant and image keys | `5312a854`, `2ee31bb2` |
+| HIP runtime | Mixed Mia compressor dispatch, single scheduler accounting per round, optional persistent fused grouped experts | `c710a54f`, `54027604`, `e87f8a0b` |
 
 Our serving configuration allows **10 simultaneous chats**, up to 1,003,502
 usable positions per chat including output, sharing a pool of 5,263,360 positions.
 This does not reserve ten 1M windows. Both ranks must use a matching build and kit.
 See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefill-and-retry).
 
-> **Before serving multiple users:** the deployed snapshot predates the
+> **Before serving multiple users:** follow the
 > [upstream replay-floor change](https://github.com/Shoestring-dev/StrixFold/commit/ddfca19c98fb4ccb6e5048528613f5dd6c9b0b5c).
 > Set `REPLAY_FLOOR=1` in the HIP launcher config or `TF_DS_REPLAY_FLOOR=1`
 > on both ranks when launching directly. With it off, a short final chunk
@@ -68,17 +70,33 @@ See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefi
 | 10 cached agents, shorter histories | Control vs. short packing + fair admission | Longest stream gap 8.17 to 1.54 s; slowest first token 8.75 to 9.60 s |
 | 10 SparkDash prose streams | Same admission comparison | 82.8 to 83.8 aggregate decode tokens/s |
 
-These are **different experiments**, not cumulative speedups or GPU
-measurements of the new integrated main. The 32K
-checkpoints and long-prompt rotation passed host tests; their GPU performance
-and output parity have not yet been measured. Wider packing, adaptive draft
-offers and hybrid USB4STREAM transport remain experimental.
+### What improves with concurrent sessions?
+
+With **seven cached agents**, batching by context and retaining finer KV
+checkpoints reduced the slowest first token from 9.24 to 5.77 seconds
+(-38%) while wall throughput stayed near 52.6 tok/s. At **ten agents**,
+the same change cut fresh input by 55% and raised wall throughput from
+58.94 to 63.91 tok/s (+8.4%). Less repeated prompt work freed time for
+generation. In a separate shorter-history test, packing compatible prompts
+and limiting admission time let already-running agents resume sooner:
+the longest ten-agent streaming pause fell 81%, but the last agent waited
+0.85 seconds longer for its first token. These gains are not additive.
+
+On the newer grouped decode control, one, seven and ten agents generated
+**46.8, 72.6 and 77.1 aggregate tok/s**, respectively. More sessions
+share model work, but also compete for GPU time: these are totals, not
+per-user rates. Optional fusion added about 2% at ten and nothing at
+seven, so it remains off. Wider packing, adaptive draft offers and hybrid
+USB4STREAM also remain experimental.
+
+See [live measurements and collection](docs/EXPERIMENTS-1214.md#production-throughput)
+for the active replay results and the 10-second throughput recorder.
 
 ## Branch guide
 
 | Branch | Purpose |
 |---|---|
-| `serve-1214-variants` | Serving code, two model routes, long-prompt recovery and this report |
+| `serve-1214-variants` | Earlier two-route serving snapshot with long-prompt recovery |
 | `serve-1214-streaming` | Single-model streaming baseline |
 | `serve-1214-hybrid` | Isolated USB4STREAM/TCP transport trial |
 | `local-1214` | Experimental integration, including wider packing, overlap and yielding |

@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash 1214: two-host experiments
 
-December 15-18, 2026. Two Strix Halo gfx1151 hosts, tensor parallelism
+December 15-19, 2026. Two Strix Halo gfx1151 hosts, tensor parallelism
 across two USB4 IP links, MTU 1500 on both, HIP and the
 [Mia 1214 EXL3 pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw).
 The fork starts at [Shoestring-dev/StrixFold 89dd6b71](https://github.com/Shoestring-dev/StrixFold/commit/89dd6b71).
@@ -30,6 +30,55 @@ tokens per second was not always the best for the longest pause.
   sampling, build and slot budgets vary between sections. Compare columns
   within a row, not peaks across tables. Matching digests establish parity on
   the sampled inputs, not accuracy or isolation in general.
+
+## Production throughput
+
+On December 19, build `2ee31bb2` delivered **107,631 new output tokens
+in 1,660.13 seconds (64.83 aggregate tok/s)** between 06:22:05 and
+06:49:45 EST. The sum of finished and live counters rose from 1,194,409
+to 1,302,040. A 22.6-second sample at the beginning reached 78.3 tok/s
+with six requests running. The longer window includes prefill and pauses.
+These are live observations, not a controlled speedup over another build.
+The 116 completed requests in that window reported 201,176 fresh prompt
+tokens at 605 tok/s of prefill time and 99.41% prompt token reuse.
+
+In the earlier December 18 deployment window (20:47-22:40 EST), all
+20 canonical saves had a subsequent in-place resume at the same extent
+and position. Nine advanced by 512 tokens while another session decoded;
+13 involved images. The 21,504 total rows advanced were computed earlier,
+not eliminated. At high concurrency this mode backs off, so do not
+attribute the six-stream rate to replay. Of 3,755 image references, 3,618
+were covered by KV reuse, 100 used cached embeddings and 37 required
+encoding. The local launcher retained the same image identity across
+reviewed builds with identical vision assets and kernel kit. Do not reuse
+that identity across changes to preprocessing, weights or tower math.
+
+### Collect on the serving host
+
+The optional Python 3 user service polls only the local server's
+`/metrics` endpoint every 10 seconds. Install from the repository root:
+
+```bash
+install -Dm644 tools/throughput.py ~/.local/lib/strixfold/throughput.py
+install -Dm644 tools/strixfold-throughput.service ~/.config/systemd/user/strixfold-throughput.service
+systemctl --user daemon-reload
+systemctl --user enable --now strixfold-throughput.service
+python3 tools/throughput.py --minutes 5 10 20
+```
+
+For unattended boot, the user manager needs lingering enabled. The service
+retains 30 days of numeric counters in
+`$XDG_STATE_HOME/strixfold/throughput.db` (default under `~/.local/state`).
+Output is the change in finished plus live generated tokens divided by
+observed wall seconds, including idle samples. Prefill divides completed
+fresh prompt tokens by reported prefill seconds. No completions can mean
+no prefill measurement even during a long prefill. Never count an entire
+long generation in the interval where its request finished.
+
+The report skips gaps over 15 seconds and visible cumulative counter
+resets. Check coverage and last sample age. Cancellations, a restart
+between polls or non-atomic transfers from live to finished counts can
+distort short windows. No prompts, responses or request labels are stored.
 
 ## Idle canonical replay and grouped decode
 
