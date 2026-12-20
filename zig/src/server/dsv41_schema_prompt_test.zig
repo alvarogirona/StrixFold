@@ -244,8 +244,10 @@ test "TF_DSV41_SCHEMA_PROMPT off: every recorded conversation's prompt ids are t
         const tools: []const Value = if (c.get("tools").? == .array) c.get("tools").?.array else &.{};
         const thinking = c.get("thinking").?.bool;
         const rf = try jsonSchema(a, c.get("response_format").?);
-        // the server refuses some recorded messages (content parts the encoder takes, the image marker as text)
+        // Some recorded content parts are unsupported. Literal image markers
+        // in text are escaped, not refused, since #99.
         const plain = off.prepared(a, c.get("messages").?, tools, thinking, null) catch |e| if (e == error.Refused) continue else return e;
+        try std.testing.expect(std.mem.indexOfScalar(u32, plain, Rig.image_id) == null);
         try std.testing.expectEqualSlices(u32, plain, try off.prepared(a, c.get("messages").?, tools, thinking, rf));
         try std.testing.expectEqualSlices(u32, plain, try on.prepared(a, c.get("messages").?, tools, thinking, null));
         // and they are the template's own render of the server's normalized messages, as before the switch existed
@@ -260,7 +262,7 @@ test "TF_DSV41_SCHEMA_PROMPT off: every recorded conversation's prompt ids are t
         try std.testing.expectEqualSlices(u32, try off.rig.text().renderIds(a, ready, o, &problem), plain);
         compared += 1;
     }
-    try std.testing.expectEqual(@as(usize, 32), compared);
+    try std.testing.expectEqual(@as(usize, 43), compared);
 }
 
 test "the switch on adds the block only to a request with a response_format, on an empty system message the encoder's way" {
