@@ -2,7 +2,7 @@
 
 This is a downstream fork of [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold)
 originally based on `89dd6b71`. **`main`** integrates upstream through
-`cb56a79a` with the serving patches and experimental branches. The deployed
+`01422f13` with the serving patches and experimental branches. The deployed
 runtime is **`2ee31bb2`**, included in main. It targets the
 [Mia 1214 EXL3 2.9 bpw pack](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
 on two gfx1151 hosts connected by two USB4 networking links. Weights, edit tensors,
@@ -61,6 +61,29 @@ See the [scheduler and retry notes](tools/dsv41-hip/ADAPTER.md#long-prompt-prefi
 > on both ranks when launching directly. With it off, a short final chunk
 > can read attention keys from a previous request ([#85](https://github.com/Shoestring-dev/StrixFold/issues/85)).
 
+### December 19 upstream integration
+
+- [#118](https://github.com/Shoestring-dev/StrixFold/pull/118) overlaps
+  expert reads and uploads, loads the tokenizer alongside the engine and
+  reports startup timings. Use `LOAD_RING=0` for the older loader.
+- [#119](https://github.com/Shoestring-dev/StrixFold/pull/119) brings fused
+  experts, Engram reads, attention overlap, combined collective kernels
+  and asynchronous readback. Several paths already existed here. The
+  upstream fused launcher is now the default. Use `EXPERTS_FUSED=0` on
+  both ranks for separate launches. For direct starts, the old
+  `TF_DS_GROUPED_MOE` is a fallback for `TF_DS_EXPERTS_FUSED`.
+- [#120](https://github.com/Shoestring-dev/StrixFold/pull/120) shares
+  temporary storage across split halves. Packed agents still need separate
+  inputs, routing, draft taps and logits. `PREFILL_CHUNK_ROWS=2048` remains
+  the default; optional 4096-row passes stop at checkpoint boundaries.
+- [#117](https://github.com/Shoestring-dev/StrixFold/pull/117) can reuse
+  decode states every 128 tokens. **Leave `REPLY_STATES=0` for reproducible
+  replay.** Using decoded states can change subsequent output. Background
+  canonical prefill runs only with reply states off and 2048-row passes.
+
+Rebuild both ranks and the matching HIP kit together. The results below
+predate this integration; they do not measure its incremental effects.
+
 ## Results from this fork
 
 | Workload | Comparison | Result |
@@ -86,7 +109,7 @@ On the newer grouped decode control, one, seven and ten agents generated
 **46.8, 72.6 and 77.1 aggregate tok/s**, respectively. More sessions
 share model work, but also compete for GPU time: these are totals, not
 per-user rates. Optional fusion added about 2% at ten and nothing at
-seven, so it remains off. Wider packing, adaptive draft offers and hybrid
+seven, so it stayed off on that build. Wider packing, adaptive draft offers and hybrid
 USB4STREAM also remain experimental.
 
 See [live measurements and collection](docs/EXPERIMENTS-1214.md#production-throughput)
@@ -112,66 +135,113 @@ See the [experiment report](docs/EXPERIMENTS-1214.md) for what we kept, rejected
 ## Upstream StrixFold overview
 
 The following overview, plots, performance comparisons and installation notes
-are from Shoestring-dev's **1017** baseline. They are not measurements of the
-1214 fork. The badges link to the upstream community.
+are from Shoestring-dev and contributors, across 1017 and 1214 packs.
+They are not measurements of this fork. The badges link to the upstream community.
 
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
-TensorFold for AMD Strix Halo: DeepSeek-V4.1-Flash on two Strix Halo boxes, split across both over plain USB4
-networking.
+**Run DeepSeek-V4.1-Flash on two AMD Strix Halo mini PCs.** StrixFold splits the model across both boxes over plain
+USB4 networking or RDMA, with an AMD HIP backend and kernels written for Strix Halo (gfx1151).
 
-This is a fork of [TensorFold](https://github.com/ashhart/TensorFold) by way of
-[Bertholomus AI's DeepSeek fork](https://github.com/bertholomus/TensorFold). It adds an AMD HIP backend, kernels
-written for Strix Halo (gfx1151), and tensor parallel across two boxes over their USB4 ports. On two Ryzen AI Max+ 395
-machines it runs DeepSeek-V4.1-Flash at about 72% of the speed of two NVIDIA DGX Sparks, with the same output quality.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/today-dark.svg">
+    <img src="docs/img/today-light.svg" width="860" alt="DeepSeek-V4.1-Flash on two AMD Strix Halo boxes, December 2026: one chat 77.1 tokens per second writing code, prompt reading 1,524 tokens per second on a 64K-token prompt, eight chats at once 104 tokens per second in total">
+  </picture>
+</p>
 
-![One chat: 52.8 tokens per second, against 13.3 for the previous engine and about 73 for two DGX Sparks](docs/img/one-chat.svg)
+<p align="center">
+  <a href="docs/GETTING-STARTED.md"><b>Get started</b></a> ·
+  <a href="docs/HARDWARE.md">Hardware</a> ·
+  <a href="docs/RESULTS.md">Results</a> ·
+  <a href="docs/COMMUNITY-RESULTS.md">Owners' numbers</a> ·
+  <a href="https://discord.gg/D4FgAJnKd9">Discord</a>
+</p>
 
-![Prompt reading: 1,543 tokens per second, against about 270 for the previous engine and 2,180 for two DGX Sparks](docs/img/prompt-reading.svg)
+## What it does
 
-![Several chats at once: from 52.8 tokens per second for one chat to 108 for eight](docs/img/several-chats.svg)
+- **DeepSeek-V4.1-Flash, 1214 and 1017,** from the published EXL3 packs: [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md).
+- **Up to 1M tokens of context.** Prompt states are kept in memory, on disk if you turn it on, and as an opt-in inside
+  replies, so long conversations and agents pick up where they left off instead of reading everything again.
+- **Drafting that never changes the text.** Drafts on or off, the reply is the same token for token; on is faster.
+- **Images,** read on the GPU with `MODALITIES=text_image`.
+- **OpenAI and Anthropic APIs** with tool calls and structured output, and a guard against thinking loops for agent
+  harnesses: [docs/AGENTS.md](docs/AGENTS.md).
+- **Two ways to link the boxes:** plain USB4 networking over both cables, or RDMA through network cards or over the
+  USB4 cables themselves: [docs/TUNING.md](docs/TUNING.md).
+- **Checked builds.** An engine change merges only after a two-box run gives the same logits and replies as main.
 
-## Upstream results (1017)
+## Upstream speed results
 
-| | One chat | Prompt reading | Eight chats at once |
-|---|---:|---:|---:|
-| DwarfStar, the previous two-box engine (18 Oct 2026) | 13.3 tok/s | ~270 tok/s | |
-| This port, first run (19 Oct) | 20.6 tok/s | 829 tok/s | |
-| This port now | **52.8 tok/s** | **1,543 tok/s** | **108 tok/s** |
-| 2 × DGX Spark, same weights (reference) | ≈73 tok/s | 2,180 tok/s | |
+| | Tokens per second |
+|---|---:|
+| One chat, writing code* | **77.1** |
+| Prompt reading, a 64K-token prompt, cold* | **1,524** |
+| Eight chats at once, in total | **104** |
 
-- One chat is 72.3% of two DGX Sparks; prompt reading is 70.8%.
-- Writing speeds are with drafting on, the shipped default (`DRAFTS=1` in `serve.conf`). With it off, one chat writes
-  about 32 tok/s. Drafting gives exactly the same text either way.
-- Writing speed holds at long context: from an empty prompt to 48K tokens of context it drops about 4%
-  ([Speed at long context](docs/RESULTS.md#speed-at-long-context)).
-- Quality matches the Spark build: MMLU-Pro 84.8%, HumanEval+ 92%.
-- Context windows from 16K up to 1M tokens.
-- How each number was measured, with the raw tables: [docs/RESULTS.md](docs/RESULTS.md).
-- Numbers from other people's boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours.
+*Measured by our contributor twotwenty.
 
-Setting up with an AI coding tool? Read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first: it says what changes on your boxes and
-has the lines to give the tool. **New (November 2026):** tested on made-up boxes and on our own pair of Bosgame M5s, not yet on a
-fresh pair. Tell us where it gets stuck.
+- Drafting is on, as shipped (`DRAFTS=1` in `serve.conf`).
+- The same weights give the published two-DGX-Spark build's quality: MMLU-Pro 84.8%, HumanEval+ 92%.
+- How each number was measured, and the history since the first run in October: [docs/RESULTS.md](docs/RESULTS.md).
+- Numbers from owners' boxes: [docs/COMMUNITY-RESULTS.md](docs/COMMUNITY-RESULTS.md). Add yours with the
+  **Results from your hardware** issue form.
 
-New boxes? [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step from two AMD Ryzen AI Halo boxes
-or two Bosgame M5s to a first answer and a benchmark. Owners also run it on Framework Desktops, Minisforum MS-S1 Maxes,
-GMKtec EVO-X2s, Beelink GTR9 Pros, and Acemagic F9As paired with Bosgame M5s: [docs/HARDWARE.md](docs/HARDWARE.md) lists each and what to watch for.
+## Built with the community
 
-StrixFold is built for systemd distributions. If you would rather not run systemd, it also works on Void Linux with
-runit: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md) is the container route. That route is not maintained upstream, so treat
-it as a worked example rather than a supported platform.
+Most of what has made StrixFold steadier and more capable since November came from its contributors: 74 pull
+requests from people other than us so far.
+
+- **A pair that fails cleanly instead of hanging.** A lost or failed box now ends the pair rather than leaving the other
+  one waiting: rank 0 watches the control links while idle ([derekwheel](https://github.com/derekwheel)), keepalive probes on the control link
+  ([TheBeaninator](https://github.com/TheBeaninator)), a follower whose GPU failed stops at once and a late peer is waited for
+  ([dturini12](https://github.com/dturini12)), and clean exits on a stop or a failed pair ([TheBeaninator](https://github.com/TheBeaninator), [jabata](https://github.com/jabata)).
+- **A server that holds up under load.** A cap on queued requests that answers 429 with Retry-After, idle connections
+  that give their memory back ([TheBeaninator](https://github.com/TheBeaninator)), and a failed round that ends every job it holds, plus the
+  robustness fixes ported from upstream TensorFold ([dturini12](https://github.com/dturini12)).
+- **Safer inputs.** Pictures checked and size-bounded before they are decoded, and a refused Engram row that no longer
+  leaks its buffers ([dturini12](https://github.com/dturini12)).
+- **More to run.** 1214 support, images on the GPU, prompt states on disk and inside replies, and a longer-reaching
+  thinking-loop guard ([dturini12](https://github.com/dturini12)); RDMA ([TheBeaninator](https://github.com/TheBeaninator)), with Intel E810 cards and both cables at once
+  ([tibcsi0407](https://github.com/tibcsi0407)).
+- **Faster and leaner.** Faster decode, a faster start-up and about a quarter less GPU memory for prompt reading
+  ([derekwheel](https://github.com/derekwheel)), plus prompt and decode trims ([dturini12](https://github.com/dturini12), [jabata](https://github.com/jabata), [StormstoutLau](https://github.com/StormstoutLau)) and
+  idle proxy threads that stop burning CPU ([cc-bjojac](https://github.com/cc-bjojac), [dturini12](https://github.com/dturini12)).
+- **More places to run it.** Fedora in rootless Podman ([derekwheel](https://github.com/derekwheel)), Framework Desktops on Ubuntu
+  ([dineshr93](https://github.com/dineshr93)), Void Linux and the Acemagic F9A ([enncoded](https://github.com/enncoded)), and the cache and timing counters that help
+  debug a pair ([jabata](https://github.com/jabata), [TheBeaninator](https://github.com/TheBeaninator)).
+
+Thanks also to everyone who sent results, bug reports and test runs, on GitHub and in the
+[Discord](https://discord.gg/D4FgAJnKd9).
+
+## Runs on
+
+Seven kinds of Strix Halo box so far: AMD Ryzen AI Halo, Bosgame M5, Framework Desktop, Minisforum MS-S1 Max, GMKtec
+EVO-X2, Beelink GTR9 Pro and Acemagic F9A, on Debian, Ubuntu, Fedora and Void Linux. [docs/HARDWARE.md](docs/HARDWARE.md)
+lists each and what to watch for.
+
+## Get started
+
+1. **New boxes:** [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) goes step by step to a first answer and a
+   benchmark. On Bosgame M5s, start with [docs/BOSGAME-M5.md](docs/BOSGAME-M5.md).
+2. **With an AI coding tool:** read [docs/AI-SETUP.md](docs/AI-SETUP.md) yourself first. It says what changes on your
+   boxes and has the lines to give the tool.
+3. **Check your downloads** with `tools/strixfold/doctor.py`.
+
+StrixFold is built for systemd distributions. Void Linux with runit works too, as a worked example rather than a
+supported platform: [docs/VOID-RUNIT.md](docs/VOID-RUNIT.md).
 
 ## Upstream test hardware
 
 | | |
 |---|---|
-| Boxes | 2 × AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each |
-| Link | two USB4 cables (thunderbolt_net), MTU 1500 on both |
+| Boxes | 2 × Bosgame M5: AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB unified memory each, in their stock power mode |
+| Link | two USB4 cables (thunderbolt_net) at 20 Gb/s per lane, MTU 1500 on both |
 | GPU stack | ROCm 10.0.0-4 (HIP 7.15, clang 23), Linux kernel 7.2.7 |
 | Toolchain | Zig 0.17.0, Python 3.13 |
-| Model | DeepSeek-V4.1-Flash-1017 as an EXL3 2.9 bpw pack (211 GB), plus its Engram shards (203 GB). Not included: download them yourself. 1214 runs too: [docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md). |
+| Model | DeepSeek-V4.1-Flash-1214 or 1017 as an EXL3 2.9 bpw pack (about 211 GB), plus its Engram shards (203 GB). Not included: download them yourself ([docs/DEEPSEEK-1214.md](docs/DEEPSEEK-1214.md)). |
 
 No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on the GPU with `MODALITIES=text_image`
 (the model's vision tower on the first box; setup and limits in
@@ -182,13 +252,16 @@ No NVIDIA driver, CUDA or NCCL is used. Text is the default; image input runs on
 
 - An AMD HIP backend for the DeepSeek-V4.1 family. The branch this fork started from had no HIP code; TensorFold's main
   line has its own HIP backend, and the DeepSeek and two-box USB4 changes are being moved onto it as small pull requests
-  ([#2065](https://github.com/ashhart/TensorFold/issues/2065), [#2066](https://github.com/ashhart/TensorFold/issues/2066)).
+  ([#2065](https://github.com/ashhart/TensorFold/issues/2065), [#2066](https://github.com/ashhart/TensorFold/issues/2066));
+  five are merged so far.
 - Strix Halo kernels for the EXL3 weights, sparse attention, top-k and the routed experts.
 - Tensor parallel across two boxes over plain USB4 networking, with prompt reading running while data moves between
-  them, and the traffic split over both cables.
+  them, and the traffic split over both cables. RDMA too, over the USB4 cables or through network cards.
 - Drafting that gives exactly the same text with drafts on or off, and switches itself off when six or more chats are
   running.
 - Long context up to 1M tokens, and a fix for a crash between the two boxes on long prompts.
+- Kept prompt states, in memory and on disk, so a returning conversation skips re-reading what it already sent.
+- Both DeepSeek-V4.1-Flash releases (1017 and 1214) and image input.
 - Output checks (logits hashes and decode receipts) and the benchmark tools, so you can verify your own build.
 
 The full list, file by file, is in [CHANGES.md](CHANGES.md).

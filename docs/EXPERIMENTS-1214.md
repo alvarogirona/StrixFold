@@ -133,7 +133,12 @@ do not measure this mode.
 
 ### Fused grouped MoE
 
-The default already groups experts. `TF_DS_GROUPED_MOE=1` on **both**
+These measurements predate upstream [#119](https://github.com/Shoestring-dev/StrixFold/pull/119).
+For the newer launcher use `TF_DS_EXPERTS_FUSED=0` for the control and
+`TF_DS_EXPERTS_FUSED=1` for fusion (now the default). The launch grid
+differs from the one measured below.
+
+On the tested build, `TF_DS_GROUPED_MOE=1` on **both**
 HIP ranks dispatches the kit's persistent fused gate/up and down tasks
 after decode preparation. Leave `TF_DS_ORDERED_EXPERTS=0`: the fused path
 requires per-expert publication. 2D and missing specializations use
