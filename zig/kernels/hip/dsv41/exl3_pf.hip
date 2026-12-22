@@ -12,7 +12,8 @@
  *
  * Changes against pf_moe.hip: the engine form only (no TfDsExl3MoeArgs entries, no host launchers: the engine launches
  * the symbols with pf_abi.h's grids); abi.h's struct in place of TfDsExl3PfMoeArgs (same layout, lower-case names);
- * w_core.cuh's helpers inlined. Compiled with the kit's flags (-ffp-contract=off, IEEE denormals), not w-pf's. */
+ * w_core.cuh's helpers inlined. Compiled with the kit's flags (-ffp-contract=off, IEEE denormals), not w-pf's. Templates
+ * take K2 (half-bits a value, pf_end), so an odd K2 (2.5 bpw) decodes too. */
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
@@ -159,7 +160,7 @@ __device__ __forceinline__ uint32_t mul1_prod(uint32_t w)
 #endif
 }
 
-// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-D:16-D]. PF_PK16: each product
+// r = the 32 stream bits starting at the first value's state: w0 = r[31:16], w1 = r[31-D:16-D] (D = pf_d<K2>). PF_PK16: each product
 // w * 0x83DCD12D mod 2^32 as w * 0xD12D + ((w * 0x83DC) mod 2^16) << 16 with full-rate 16-bit multiplies (v_mul_lo_u32
 // is quarter rate): v_pk_mul_lo_u16 by 0x83DC0000 gives the second term (low lane times 0), v_mad_u32_u16 adds the
 // first; w0 read as r's high half (op_sel), so no shift. The same 32-bit products, so the same bits.
@@ -181,11 +182,17 @@ __device__ __forceinline__ uint32_t mul1_lo(uint32_t w)    // (w[15:0] * 0x83DCD
     return p;
 }
 
+// One past the last stream bit of value p's window (exl3.hip stream_end): odd K2 alternate (K2 - 1) / 2, (K2 + 1) / 2 bits.
 template <int K2>
+__host__ __device__ constexpr int pf_end(int p) { return (K2 & 1) ? ((p + 1) * K2 - ((p + 1) & 1)) / 2 : (p + 1) * (K2 / 2); }
+// pf_end at a runtime position, as a macro so even K2 compile to the same code as before.
+#define PF_END(K2_, p_) (((K2_) & 1) ? (((p_) + 1) * (K2_) - (((p_) + 1) & 1)) / 2 : ((p_) + 1) * ((K2_) / 2))
+template <int K2>
+__host__ __device__ constexpr int pf_d() { return pf_end<K2>(1) - pf_end<K2>(0); }
+
+template <int D>
 __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
 {
-    // Even positions end at floor((p+1)*K2/2); the second state follows ceil(K2/2) bits later.
-    constexpr int D = (K2 + 1) / 2;
 #if PF_PK16
     const uint32_t s0 = __builtin_amdgcn_sad_u8(mul1_hi(r), 0u, 0x64006400u);
     const uint32_t s = __builtin_amdgcn_sad_hi_u8(mul1_lo(__builtin_amdgcn_alignbit(r, r, 16 - D)), 0u, s0);
@@ -199,7 +206,7 @@ __device__ __forceinline__ uint32_t dec_pair(uint32_t r)
 }
 
 // Per lane (column c = lane & 15, k half h = lane >> 4): the 4 pairs p0 = 32(c%8) + 8q + 4(c/8) + 2h
-// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 128*K2); with the tile
+// (rows 8h + 2q, +1 of column c). Window of pair q starts at stream bit b (mod 256K); with the tile
 // staged as S[0..TW-1] = words, S[TW] = word 0 (tail-biting), r = alignbit(S[j], S[j+1], sh).
 template <int K2>
 struct LaneDec
@@ -213,7 +220,7 @@ struct LaneDec
         for (int q = 0; q < 4; ++q)
         {
             const int p0 = 32 * (col & 7) + 8 * q + 4 * (col >> 3) + 2 * h;
-            int b = ((p0 + 1) * K2 / 2 - 16 + TB) % TB;
+            int b = (PF_END(K2, p0) - 16 + TB) % TB;
             if (b == 0) b = TB;
             j[q] = (b - 1) >> 5;
             sh[q] = 32 - (b - 32 * j[q]);
@@ -279,7 +286,7 @@ struct Words
         {
             uint32_t v[4];
             #pragma unroll
-            for (int q = 0; q < 4; ++q) v[q] = dec_pair<K2>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
+            for (int q = 0; q < 4; ++q) v[q] = dec_pair<pf_d<K2>()>(__builtin_amdgcn_alignbit(w[t][q][0], w[t][q][1], d.sh[q]));
             *reinterpret_cast<u32x4*>(&bd[t][lane >> 4][lane & 15][0]) = (u32x4) {v[0], v[1], v[2], v[3]};
         }
     }
@@ -532,8 +539,8 @@ struct LaneRaw
     int row2, colA;      // B slot halves 2 (l % 4), column l / 4
     __device__ __forceinline__ explicit LaneRaw(int lane)
     {
-        // the 64-bit window starting at stream bit floor((8 l + 1) K2 / 2) - 16 (tail-biting): words j .. j + 2, j's bit 32 - sh first
-        int b = ((8 * lane + 1) * K2 / 2 - 16 + TB) % TB;
+        // the 64-bit window starting at stream bit E(8 l) - 16 (tail-biting): words j .. j + 2, j's bit 32 - sh first
+        int b = (PF_END(K2, 8 * lane) - 16 + TB) % TB;
         if (b == 0) b = TB;
         const int j = (b - 1) >> 5;
         sh = 32 - (b - 32 * j);
@@ -572,7 +579,7 @@ struct RawReg
             for (int k = 1; k < 4; ++k) r[k] = __builtin_amdgcn_alignbit(lo, hi, 32 - k * K2);
             #pragma unroll
             for (int k = 0; k < 4; ++k)
-                *reinterpret_cast<uint32_t*>(&bd[t][k & 1][lr.colA + 8 * (k >> 1)][lr.row2]) = dec_pair<K2>(r[k]);
+                *reinterpret_cast<uint32_t*>(&bd[t][k & 1][lr.colA + 8 * (k >> 1)][lr.row2]) = dec_pair<pf_d<K2>()>(r[k]);
         }
     }
 };
@@ -682,9 +689,8 @@ __device__ __forceinline__ void kloop_g3(const AS1 uint32_t* wbase, size_t kstri
 template <int K2, int NM>
 __device__ void gu_body(const MoeView& a)
 {
-    constexpr int K = K2 / 2;
     constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
-    constexpr bool USE_RAWREG = PF_RAWREG && K <= 5 && NM == 64 && !PF_GA_GU;
+    constexpr bool USE_RAWREG = PF_RAWREG && K2 <= 10 && NM == 64 && !PF_GA_GU;
     constexpr int AS_B = PF_GA_GU ? 0 : 2 * 2 * NMAX * aw_of<NM>() * 2, CZ_B = 2 * 16 * CZW * 4;
     __shared__ __attribute__((aligned(16))) unsigned char smem[AS_B > CZ_B ? AS_B : CZ_B];
     __shared__ __attribute__((aligned(16))) BSlot bds[8];
@@ -696,13 +702,13 @@ __device__ void gu_body(const MoeView& a)
     const int strips = (int) (a.I / 128);
     const int ljob = (int) blockIdx.x / strips, strip = (int) blockIdx.x % strips;
     int job = ljob;
-    if constexpr (K >= 2 && K <= 6)
+    if constexpr (K2 % 2 == 0 && K2 >= 4 && K2 <= 12)   // even K2 only: count_body buckets whole bits (odd K2 runs the full grid)
     {
         if (a.E <= 512 && a.maxjobs <= 1000 && a.k2g && a.k2d && gp<const int>(a.meta)[2049] == 1)
         {
             const AS1 uint16_t* k2_hdr = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 2038);
-            const int base = (int) k2_hdr[2 * (K - 2)];
-            const int cnt = (int) k2_hdr[2 * (K - 2) + 1];
+            const int base = (int) k2_hdr[2 * (K2 / 2 - 2)];
+            const int cnt = (int) k2_hdr[2 * (K2 / 2 - 2) + 1];
             if (ljob >= cnt) return;
             job = base + ljob;
         }
@@ -795,7 +801,6 @@ __device__ void gu_body(const MoeView& a)
 template <int K2, int NM, bool ATOMIC = false>
 __device__ void down_body(const MoeView& a)
 {
-    constexpr int K = K2 / 2;
     constexpr int TW = 4 * K2, NMAX = NM, RBM = NM / 16;
     constexpr bool GA = PF_GA_DOWN && NM == 64;   // 128-row jobs keep the LDS staging (global A spills there)
     constexpr int AS_B = GA ? 0 : 2 * NMAX * aw_of<NM>() * 2, CZ_B = 16 * 2 * CZW * 4;
@@ -810,13 +815,13 @@ __device__ void down_body(const MoeView& a)
     const int pairs = (int) (a.H / 256);
     const int ljob = (int) blockIdx.x / pairs, sp = (int) blockIdx.x % pairs;
     int job = ljob;
-    if constexpr (K >= 2 && K <= 6)
+    if constexpr (K2 % 2 == 0 && K2 >= 4 && K2 <= 12)   // even K2 only: count_body buckets whole bits (odd K2 runs the full grid)
     {
         if (a.E <= 512 && a.maxjobs <= 1000 && a.k2g && a.k2d && gp<const int>(a.meta)[2049] == 1)
         {
             const AS1 uint16_t* k2_hdr = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 2038);
-            const int base = (int) k2_hdr[10 + 2 * (K - 2)];
-            const int cnt = (int) k2_hdr[10 + 2 * (K - 2) + 1];
+            const int base = (int) k2_hdr[10 + 2 * (K2 / 2 - 2)];
+            const int cnt = (int) k2_hdr[10 + 2 * (K2 / 2 - 2) + 1];
             if (ljob >= cnt) return;
             const AS1 uint16_t* dn_map = reinterpret_cast<const AS1 uint16_t*>(gp<const int>(a.meta) + 1538);
             job = (int) dn_map[base + ljob];
@@ -1214,23 +1219,24 @@ extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot(tf_d
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_rot_jobs(tf_ds_exl3_pf_args a) { pfmoe::rot_jobs_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine(tf_ds_exl3_pf_args a) { pfmoe::combine_body(view_of(a)); }
 extern "C" __global__ __launch_bounds__(256) void tf_ds_exl3_pf_experts_combine_range(tf_ds_exl3_pf_args a, unsigned first, unsigned rows) { pfmoe::combine_range_body(view_of(a), (int) first, (int) rows); }
-#define PF_EXPERTS_ENTRY_OCC2(KB, K2B) \
+#define PF_EXPERTS_ENTRY_OCC2(K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 64>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64, false>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64, true>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 128>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128, false>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128, true>(view_of(a)); }
-#define PF_EXPERTS_ENTRY(KB, K2B) \
+#define PF_EXPERTS_ENTRY(K2B) \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 64>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64, false>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down64_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 64, true>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_gu128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::gu_body<K2B, 128>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128, false>(view_of(a)); } \
     extern "C" __global__ __launch_bounds__(pfmoe::THREADS) void tf_ds_exl3_pf_experts_down128_k##K2B##_atomic(tf_ds_exl3_pf_args a) { pfmoe::down_body<K2B, 128, true>(view_of(a)); }
-PF_EXPERTS_ENTRY_OCC2(2, 4)
-PF_EXPERTS_ENTRY(0, 5)
-PF_EXPERTS_ENTRY_OCC2(3, 6)
-PF_EXPERTS_ENTRY_OCC2(4, 8)
-PF_EXPERTS_ENTRY_OCC2(5, 10)
-PF_EXPERTS_ENTRY(6, 12)
+// by K2 (half-bits a value): K2 5 is 2.5 bpw
+PF_EXPERTS_ENTRY_OCC2(4)
+PF_EXPERTS_ENTRY_OCC2(5)
+PF_EXPERTS_ENTRY_OCC2(6)
+PF_EXPERTS_ENTRY_OCC2(8)
+PF_EXPERTS_ENTRY_OCC2(10)
+PF_EXPERTS_ENTRY(12)

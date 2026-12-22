@@ -680,20 +680,14 @@ pub const Chunk = struct {
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         {
-            // a dense indexer wk (the 1214 pack) rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
+            // a dense indexer wk or compressor wkv rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
             var dense_n: usize = 0;
-            for (e.w.layers) |lay| {
-                if (lay.comp_wkv) |cw| {
-                    if (cw.dense != 0 and lay.ratio == 1) dense_n = @max(dense_n, cw.n);
-                }
-                const l = lay.idx_wk orelse continue;
+            for (e.w.layers) |lay| for ([_]?weights.Linear{ lay.idx_wk, lay.comp_wkv }) |ol| {
+                const l = ol orelse continue;
                 if (l.dense != 0) dense_n = @max(dense_n, l.n);
-            }
-            if (e.w.dspark) |ds| for (ds.blocks) |lay| {
-                if (lay.comp_wkv) |cw| {
-                    if (cw.dense != 0 and lay.ratio == 1) dense_n = @max(dense_n, cw.n);
-                }
-                const l = lay.idx_wk orelse continue;
+            };
+            if (e.w.dspark) |ds| for (ds.blocks) |lay| for ([_]?weights.Linear{ lay.idx_wk, lay.comp_wkv }) |ol| {
+                const l = ol orelse continue;
                 if (l.dense != 0) dense_n = @max(dense_n, l.n);
             };
             if (dense_n != 0) {
@@ -829,7 +823,7 @@ pub fn groupedZ(e: *const Engine, ch: *const Chunk, gz: u64, m: usize, ls: []con
     var off: usize = 0;
     for (ls, 0..) |l, i| {
         if (l.dense != 0) {
-            // a dense member (the 1214 pack's indexer wk, Engram wkv): dense.zig's GEMV, no rotated rows
+            // a dense member (indexer wk, Engram wkv, compressor wkv / wgate): dense.zig's GEMV, no rotated rows
             try denseRows(e, ch, m, l, xs[i], ldxs[i], outs[i], ldos[i], types[i]);
             continue;
         }
@@ -1029,14 +1023,18 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
     try mmRows(e, ch, ch.n, l, x, ldx, out, out_type, os);
 }
 
+/// Whether exl3_prefill.matmulBatch can take the batch: a dense member has no EXL3 K2 to unpack.
+fn batchable(ls: []const weights.Linear) bool {
+    for (ls) |l| if (l.dense != 0) return false;
+    return true;
+}
+
 /// Batched prompt mm for 2..4 dense EXL3 projections sharing the same row count (> 128).
 fn mmBatch(e: *const Engine, ch: *const Chunk, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, out_types: []const tri_markov.OutType, oss: []const usize) !void {
-    // Mia compressor weights can be dense. The EXL3 fallback still rotates
-    // every input using quantization tables that dense weights do not have.
-    for (ls) |l| if (l.dense != 0) {
-        for (ls, 0..) |member, i| try mm(e, ch, member, xs[i], ldxs[i], outs[i], out_types[i], oss[i]);
+    if (!batchable(ls)) {
+        for (ls, xs, ldxs, outs, out_types, oss) |li, x, ldx, out, ot, os| try mmRows(e, ch, ch.n, li, x, ldx, out, ot, os);
         return;
-    };
+    }
     try exl3_prefill.matmulBatch(e.pf, e.t, ch.ws, ls, xs, .bf16, ldxs, outs, out_types, oss, ch.n);
 }
 
@@ -2315,6 +2313,16 @@ test "packed prompt buffers outlive both routes, draft absorption and head gathe
     inline for (.{ "x", "pick", "wts", "taps", "head_g" }) |field|
         try std.testing.expect(@field(a, field) != @field(b, field));
     try std.testing.expect(b.head_g >= b.taps + 3 * a.cap * 64 * 2);
+}
+
+test "a prompt batch with a 16-bit dense member goes through mmRows, not the EXL3 batch" {
+    const q: weights.Linear = .{ .words = 1, .suh = 2, .svh = 3, .k = 4096, .n = 1024, .k2 = 4 };
+    var c = q;
+    c.k2 = 0;
+    c.dense = 0x1000;
+    try std.testing.expect(batchable(&.{ q, q }));
+    try std.testing.expect(!batchable(&.{ q, c }));
+    try std.testing.expect(!batchable(&.{ c, c }));
 }
 
 test "hd ** -0.5 as the served build passes it" {

@@ -641,7 +641,8 @@ pub const Model = struct {
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2, the 1214 pack's indexer wk /
         // Engram wkv) needs dense.hip's kernels: refused here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0) or
-            (lay.idx_wk != null and lay.idx_wk.?.dense != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.dense != 0)) and m.dk == null)
+            (lay.idx_wk != null and lay.idx_wk.?.dense != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.dense != 0) or
+            (lay.comp_wkv != null and lay.comp_wkv.?.dense != 0) or (lay.comp_wgate != null and lay.comp_wgate.?.dense != 0)) and m.dk == null)
         {
             std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
             return error.MissingKernel;
@@ -1048,8 +1049,8 @@ pub const Model = struct {
             if (p.hc_inline) " hc_inline=1" else "",
             img,
             p.index_rows.suffix(), mk_tok, if (p.engram_pipe) " engram_pipe=1" else "", if (p.moe_atomic) " prefill_moe_atomic=1" else "",
-            ha,
             if (p.reply_states) " reply_states=1" else "",
+            ha,
         });
     }
 
@@ -2648,8 +2649,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .engram_pipe = true,
         .moe_atomic = true,
         .reply_states = true,
+        .head_argmax = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

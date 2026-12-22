@@ -32,7 +32,7 @@ const gib: f64 = 1 << 30;
 /// TENSORFOLD_HIP_MEMORY_LIMIT_GB unset (w-link's allocgate on both Strix Halo boxes, 2026-10-19).
 const default_limit: u64 = 110 << 30;
 
-/// The chip class gate entries name ("amd-gfx1151" for a Strix Halo) of the device TF_HIP_DEVICE picks; null without one.
+/// Chip class gate entry for TF_HIP_DEVICE, or null when unset.
 pub fn chip(a: Allocator) ?[]const u8 {
     const ordinal = envNumber(getenv("TF_HIP_DEVICE")) catch return null;
     var driver = gpu.Driver.open() catch return null;
